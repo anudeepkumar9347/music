@@ -1,0 +1,82 @@
+import { AlertThresholds, DashboardPanelConfig } from '../types/nas';
+
+export const DEFAULT_ALERT_THRESHOLDS: AlertThresholds = {
+  cpuTempC: 68,
+  memoryPct: 80,
+  storagePct: 85,
+};
+
+export const DEFAULT_DASHBOARD_PANELS: DashboardPanelConfig[] = [
+  {
+    id: 'cpu_util',
+    title: 'CPU Utilization',
+    subtitle: 'Aggregate processor load',
+    visible: true,
+    colSpan: 6,
+    rowHeight: 'md',
+    collapsed: false,
+  },
+  {
+    id: 'cpu_temp',
+    title: 'CPU Temperature',
+    subtitle: 'Package thermal sensor readout (°C)',
+    visible: true,
+    colSpan: 6,
+    rowHeight: 'md',
+    collapsed: false,
+  },
+  {
+    id: 'network_io',
+    title: 'Network Throughput',
+    subtitle: 'Receive (Rx) and Transmit (Tx) rates in Mbps',
+    visible: true,
+    colSpan: 6,
+    rowHeight: 'md',
+    collapsed: false,
+  },
+  {
+    id: 'disk_io',
+    title: 'Disk Read & Write',
+    subtitle: 'Disk throughput in MB/s',
+    visible: true,
+    colSpan: 6,
+    rowHeight: 'md',
+    collapsed: false,
+  },
+  {
+    id: 'load_avg',
+    title: 'System Load Averages',
+    subtitle: '1-minute, 5-minute, and 15-minute run-queue depth',
+    visible: true,
+    colSpan: 4,
+    rowHeight: 'md',
+    collapsed: false,
+  },
+  {
+    id: 'memory_usage',
+    title: 'Memory Allocation',
+    subtitle: 'Used versus available system memory',
+    visible: true,
+    colSpan: 4,
+    rowHeight: 'md',
+    collapsed: false,
+  },
+  {
+    id: 'filesystem_capacity',
+    title: 'Filesystem Capacity',
+    subtitle: 'Used versus available storage',
+    visible: true,
+    colSpan: 4,
+    rowHeight: 'md',
+    collapsed: false,
+  },
+  {
+    id: 'library_distribution',
+    title: 'Indexed Library Distribution',
+    subtitle: 'Breakdown of indexed items across Drive, Music, and Movies',
+    visible: true,
+    colSpan: 12,
+    rowHeight: 'sm',
+    collapsed: false,
+  },
+];

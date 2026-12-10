@@ -1,4 +1,4 @@
-data/
+/data/
 nas/.env
 apps/web/.env
 **/node_modules/
