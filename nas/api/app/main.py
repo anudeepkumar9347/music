@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from dotenv import load_dotenv
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from starlette.background import BackgroundTask
@@ -131,7 +131,11 @@ def initialise() -> None:
         db.commit()
 
 
-def require_token(authorization: str | None = Header(default=None), token: str | None = Query(default=None)) -> None:
+def require_token(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    token: str | None = Query(default=None),
+) -> None:
     candidate = authorization.removeprefix("Bearer ") if authorization else token
     valid_refresh = False
     if candidate and candidate != API_TOKEN:
@@ -139,6 +143,9 @@ def require_token(authorization: str | None = Header(default=None), token: str |
             valid_refresh = db.execute("SELECT 1 FROM refresh_tokens WHERE token = ? AND expires_at > ?", (candidate, datetime.now(timezone.utc).isoformat())).fetchone() is not None
     if candidate != API_TOKEN and not valid_refresh:
         raise HTTPException(status_code=401, detail="Authentication required")
+    path = request.url.path
+    if path == "/api/upload" or path == "/api/uploads" or path.startswith("/api/uploads/"):
+        return
     now = time.time()
     recent = [stamp for stamp in REQUESTS.get(candidate or "anonymous", []) if now - stamp < RATE_WINDOW_SECONDS]
     if len(recent) >= RATE_LIMIT:

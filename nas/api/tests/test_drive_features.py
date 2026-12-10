@@ -5,12 +5,13 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
 from unittest import mock
 
-from fastapi import HTTPException, UploadFile
+from fastapi import HTTPException, Request, UploadFile
 
 TEST_ROOT = tempfile.TemporaryDirectory(prefix="orbit-drive-tests-")
 os.environ["DATA_ROOT"] = TEST_ROOT.name
@@ -36,7 +37,25 @@ class DriveFeatureTests(unittest.TestCase):
             path.mkdir(parents=True, exist_ok=True)
         if main.DB_PATH.exists():
             main.DB_PATH.unlink()
+        main.REQUESTS.clear()
         main.initialise()
+
+    @staticmethod
+    def request(path: str, method: str = "POST") -> Request:
+        return Request(
+            {
+                "type": "http",
+                "http_version": "1.1",
+                "method": method,
+                "scheme": "http",
+                "path": path,
+                "raw_path": path.encode(),
+                "query_string": b"",
+                "headers": [],
+                "server": ("test", 80),
+                "client": ("test", 1),
+            }
+        )
 
     def add_media(self, name: str, folder_id: int | None = None) -> int:
         with main.connection() as db:
@@ -51,6 +70,23 @@ class DriveFeatureTests(unittest.TestCase):
             )
             db.commit()
         return int(cursor.lastrowid)
+
+    def test_upload_endpoints_are_exempt_from_request_rate_limit(self):
+        main.REQUESTS["test-token"] = [time.time()] * main.RATE_LIMIT
+
+        main.require_token(self.request("/api/upload"), authorization="Bearer test-token")
+        main.require_token(self.request("/api/uploads"), authorization="Bearer test-token")
+        main.require_token(self.request("/api/uploads/session/chunk", "PATCH"), authorization="Bearer test-token")
+        main.require_token(self.request("/api/uploads/session/complete"), authorization="Bearer test-token")
+        self.assertEqual(len(main.REQUESTS["test-token"]), main.RATE_LIMIT)
+
+        with self.assertRaises(HTTPException) as limited:
+            main.require_token(self.request("/api/stats"), authorization="Bearer test-token")
+        self.assertEqual(limited.exception.status_code, 429)
+
+        with self.assertRaises(HTTPException) as unauthenticated:
+            main.require_token(self.request("/api/upload"), authorization=None, token=None)
+        self.assertEqual(unauthenticated.exception.status_code, 401)
 
     def test_file_can_be_trashed_and_restored_without_losing_contents(self):
         media_id = self.add_media("notes.txt")
