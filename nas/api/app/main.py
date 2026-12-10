@@ -1,3 +1,4 @@
+import errno
 import mimetypes
 import os
 import hashlib
@@ -1393,6 +1394,27 @@ def upload_status(upload_id: str, _: None = Depends(require_token)) -> dict[str,
     return dict(session)
 
 
+def _move_upload_file(source: Path, destination: Path) -> None:
+    try:
+        source.replace(destination)
+        return
+    except OSError as error:
+        if error.errno != errno.EXDEV:
+            raise
+
+    descriptor, temporary_name = tempfile.mkstemp(prefix=".upload-", suffix=".tmp", dir=destination.parent)
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as output, source.open("rb") as uploaded_file:
+            shutil.copyfileobj(uploaded_file, output)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary_path, destination)
+        source.unlink()
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
 @app.post("/api/uploads/{upload_id}/complete")
 def complete_upload(upload_id: str, _: None = Depends(require_token)) -> dict[str, str]:
     with UPLOAD_SESSION_LOCK:
@@ -1414,7 +1436,7 @@ def complete_upload(upload_id: str, _: None = Depends(require_token)) -> dict[st
             if destination.exists() or indexed_destination.exists() or db.execute("SELECT 1 FROM media WHERE path = ?", (relative.as_posix(),)).fetchone():
                 raise HTTPException(status_code=409, detail="A file with that name already exists in the destination")
             destination.parent.mkdir(parents=True, exist_ok=True)
-            source.replace(destination)
+            _move_upload_file(source, destination)
             db.execute("DELETE FROM upload_sessions WHERE id = ?", (upload_id,))
             db.commit()
     scan_library()

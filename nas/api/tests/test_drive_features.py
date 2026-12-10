@@ -1,4 +1,5 @@
 import asyncio
+import errno
 import io
 import os
 import shutil
@@ -7,6 +8,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest import mock
 
 from fastapi import HTTPException, UploadFile
 
@@ -22,7 +24,13 @@ from app import main
 
 class DriveFeatureTests(unittest.TestCase):
     def setUp(self):
-        for path in (main.MEDIA_ROOT, main.IMPORT_ROOT, main.ARTWORK_ROOT, main.DATA_ROOT / "download-cache"):
+        for path in (
+            main.MEDIA_ROOT,
+            main.IMPORT_ROOT,
+            main.UPLOAD_SESSION_ROOT,
+            main.ARTWORK_ROOT,
+            main.DATA_ROOT / "download-cache",
+        ):
             if path.exists():
                 shutil.rmtree(path)
             path.mkdir(parents=True, exist_ok=True)
@@ -98,6 +106,32 @@ class DriveFeatureTests(unittest.TestCase):
 
         self.assertEqual(main.complete_upload(session["id"], None)["status"], "indexed")
         self.assertEqual(main.library(kind="file", _=None)[0]["name"], "draft.txt")
+
+    def test_resumable_upload_finalizes_across_filesystems(self):
+        folder = main.create_folder(main.FolderInput(name="Documents"), None)
+        payload = b"%PDF-1.7 arbitrary content"
+        session = main.create_upload("report.pdf", len(payload), folder["id"], None)
+        main.append_upload(
+            session["id"],
+            offset=0,
+            chunk=UploadFile(filename="chunk.bin", file=io.BytesIO(payload)),
+            _=None,
+        )
+        source = main.UPLOAD_SESSION_ROOT / session["id"]
+        original_replace = Path.replace
+
+        def raise_cross_device_error(path: Path, target: Path) -> Path:
+            if path == source:
+                raise OSError(errno.EXDEV, "Invalid cross-device link")
+            return original_replace(path, target)
+
+        with mock.patch.object(Path, "replace", new=raise_cross_device_error):
+            result = main.complete_upload(session["id"], None)
+
+        stored = main.MEDIA_ROOT / "Documents" / "report.pdf"
+        self.assertEqual(result["status"], "indexed")
+        self.assertEqual(stored.read_bytes(), payload)
+        self.assertFalse(source.exists())
 
     def test_bulk_progress_returns_saved_positions(self):
         first_id = self.add_media("first.mp4")
