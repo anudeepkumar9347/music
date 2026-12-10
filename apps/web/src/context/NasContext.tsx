@@ -359,6 +359,8 @@ export function NasProvider({ children }: { children: React.ReactNode }) {
   playerRef.current = player;
   const eqStateRef = useRef(eqState);
   eqStateRef.current = eqState;
+  const uploadJobsRef = useRef(uploadJobs);
+  uploadJobsRef.current = uploadJobs;
   const uploadAbortControllersRef = useRef(new Map<string, AbortController>());
   const activeUploadIdRef = useRef<string | null>(null);
   const movieProgressTimersRef = useRef(new Map<string, number>());
@@ -927,9 +929,13 @@ export function NasProvider({ children }: { children: React.ReactNode }) {
           if (existing) {
             targetFolderId = existing.id;
           } else {
-            const created = await liveNasApi.createFolder(connection, targetFolderId, folderName);
+            const created = await liveNasApi.createUploadFolder(connection, targetFolderId, folderName);
             targetFolderId = created.id;
-            setDriveNodes((prev) => [created, ...prev]);
+            if (!driveNodesRef.current.some((node) => node.id === created.id)) {
+              const nextNodes = [created, ...driveNodesRef.current];
+              driveNodesRef.current = nextNodes;
+              setDriveNodes(nextNodes);
+            }
           }
         }
 
@@ -955,7 +961,6 @@ export function NasProvider({ children }: { children: React.ReactNode }) {
         );
         appendAudit({ category: 'drive', action: 'Upload Completed', detail: `Uploaded ${job.relativePath}`, status: 'ok' });
         pushToast({ tone: 'success', title: `Uploaded ${job.fileName}` });
-        await refreshLibrary();
       } catch (error) {
         const message = error instanceof Error ? error.message : 'Upload failed.';
         setUploadJobs((prev) =>
@@ -970,7 +975,11 @@ export function NasProvider({ children }: { children: React.ReactNode }) {
         }
       } finally {
         uploadAbortControllersRef.current.delete(job.id);
+        const hasQueuedJobs = uploadJobsRef.current.some(
+          (item) => item.id !== job.id && item.status === 'queued'
+        );
         activeUploadIdRef.current = null;
+        if (!hasQueuedJobs) void refreshLibrary();
       }
     };
     void upload();

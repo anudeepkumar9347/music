@@ -144,7 +144,13 @@ def require_token(
     if candidate != API_TOKEN and not valid_refresh:
         raise HTTPException(status_code=401, detail="Authentication required")
     path = request.url.path
-    if path == "/api/upload" or path == "/api/uploads" or path.startswith("/api/uploads/"):
+    is_upload_request = (
+        path == "/api/upload"
+        or path == "/api/uploads"
+        or path.startswith("/api/uploads/")
+        or (path == "/api/folders" and request.method == "POST")
+    )
+    if is_upload_request:
         return
     now = time.time()
     recent = [stamp for stamp in REQUESTS.get(candidate or "anonymous", []) if now - stamp < RATE_WINDOW_SECONDS]

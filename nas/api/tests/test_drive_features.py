@@ -78,11 +78,15 @@ class DriveFeatureTests(unittest.TestCase):
         main.require_token(self.request("/api/uploads"), authorization="Bearer test-token")
         main.require_token(self.request("/api/uploads/session/chunk", "PATCH"), authorization="Bearer test-token")
         main.require_token(self.request("/api/uploads/session/complete"), authorization="Bearer test-token")
+        main.require_token(self.request("/api/folders"), authorization="Bearer test-token")
         self.assertEqual(len(main.REQUESTS["test-token"]), main.RATE_LIMIT)
 
         with self.assertRaises(HTTPException) as limited:
             main.require_token(self.request("/api/stats"), authorization="Bearer test-token")
         self.assertEqual(limited.exception.status_code, 429)
+        with self.assertRaises(HTTPException) as folders_limited:
+            main.require_token(self.request("/api/folders", "GET"), authorization="Bearer test-token")
+        self.assertEqual(folders_limited.exception.status_code, 429)
 
         with self.assertRaises(HTTPException) as unauthenticated:
             main.require_token(self.request("/api/upload"), authorization=None, token=None)

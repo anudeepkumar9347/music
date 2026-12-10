@@ -154,7 +154,8 @@ export async function nasFetch<T>(
   path: string,
   options: RequestOptions = {}
 ): Promise<T> {
-  const { method = 'GET', body, retries = 2, timeoutMs = 4500, signal } = options;
+  const { method = 'GET', body, timeoutMs = 4500, signal } = options;
+  const retries = options.retries ?? (method === 'GET' ? 2 : 0);
   let lastError: Error = new Error('Unknown NAS request failure');
 
   for (let attempt = 0; attempt <= retries; attempt++) {
@@ -531,6 +532,23 @@ export const liveNasApi = {
       body: { parent_id: parentId ? numericId(parentId, 'folder') : null, name },
     });
     return mapFolder(folder);
+  },
+
+  createUploadFolder: async (config: ConnectionConfig, parentId: string | null, name: string) => {
+    const parentNumericId = parentId ? numericId(parentId, 'folder') : null;
+    try {
+      const folder = await nasFetch<FolderRecord>(config, '/api/folders', {
+        method: 'POST',
+        body: { parent_id: parentNumericId, name },
+      });
+      return mapFolder(folder);
+    } catch (error) {
+      if (!(error instanceof ApiResponseError) || error.status !== 409) throw error;
+      const folders = await nasFetch<FolderRecord[]>(config, '/api/folders');
+      const existing = folders.find((folder) => folder.parent_id === parentNumericId && folder.name === name);
+      if (!existing) throw error;
+      return mapFolder(existing);
+    }
   },
 
   renameNode: (config: ConnectionConfig, id: string, name: string) => {
