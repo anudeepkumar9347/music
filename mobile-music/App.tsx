@@ -258,6 +258,8 @@ function MainApp() {
   async function connectServer(url: string, showFeedback = true): Promise<boolean> {
     const trimmed = url.trim().replace(/\/+$/, '');
     if (!trimmed) {
+      setClient(null);
+      setIsConnected(false);
       if (showFeedback) setServerStatusMessage('Please enter a server address.');
       return false;
     }
@@ -271,11 +273,32 @@ function MainApp() {
       );
       const serverTracks = songLists.flat();
       const serverFavs = await nextClient.favorites().then((items) => items, () => null);
+      let playlistSyncError: string | null = null;
+      const serverPlaylists = await nextClient.playlists().then(
+        (items) => items,
+        (error: unknown) => {
+          playlistSyncError = error instanceof Error ? error.message : 'Playlist sync failed.';
+          return null;
+        },
+      );
 
       setClient(nextClient);
       setIsConnected(true);
       setAlbums(serverAlbums);
       setTracks(serverTracks);
+
+      if (serverPlaylists) {
+        const savedPlaylists = await AsyncStorage.getItem(STORAGE_KEYS.playlists);
+        const localPlaylists = savedPlaylists ? (JSON.parse(savedPlaylists) as Playlist[]).filter(
+          (playlist) => !/^\d+$/.test(playlist.id),
+        ) : [];
+        const mergedPlaylists = [...serverPlaylists, ...localPlaylists];
+        setPlaylists(mergedPlaylists);
+        await AsyncStorage.setItem(STORAGE_KEYS.playlists, JSON.stringify(mergedPlaylists));
+        if (selectedPlaylist) {
+          setSelectedPlaylist(mergedPlaylists.find((playlist) => playlist.id === selectedPlaylist.id) ?? null);
+        }
+      }
 
       if (serverFavs) {
         setFavorites(serverFavs);
@@ -292,13 +315,14 @@ function MainApp() {
         JSON.stringify({ url: trimmed })
       );
 
-      if (showFeedback) {
+      if (showFeedback || playlistSyncError) {
         setServerStatusMessage(
-          `Connected! ${serverTracks.length} tracks, ${serverAlbums.length} albums.`
+          `Connected! ${serverTracks.length} tracks, ${serverAlbums.length} albums${serverPlaylists ? `, ${serverPlaylists.length} playlists` : ''}.${playlistSyncError ? ` Playlist sync failed: ${playlistSyncError}` : ''}`
         );
       }
       return true;
     } catch (err) {
+      setClient(null);
       setIsConnected(false);
       if (showFeedback) {
         setServerStatusMessage(
@@ -405,33 +429,43 @@ function MainApp() {
     void AsyncStorage.setItem(STORAGE_KEYS.playlists, JSON.stringify(updated));
   }
 
-  function handleCreatePlaylist() {
+  async function handleCreatePlaylist() {
     if (!newPlaylistTitle.trim()) {
       Alert.alert('Name Required', 'Please enter a name for your playlist.');
       return;
     }
-    const newPlaylist: Playlist = {
-      id: `playlist-${Date.now()}`,
-      name: newPlaylistTitle.trim(),
-      description: newPlaylistDescription.trim(),
-      updatedAt: new Date().toLocaleDateString(),
-      coverArt: undefined,
-      tracks: [],
-    };
-    const updated = [newPlaylist, ...playlists];
-    savePlaylists(updated);
-    setNewPlaylistTitle('');
-    setNewPlaylistDescription('');
-    setIsNewPlaylistOpen(false);
-    setSelectedPlaylist(newPlaylist);
-    setLibraryScreen('PlaylistDetail');
+    try {
+      const newPlaylist: Playlist = client
+        ? { ...await client.createPlaylist(newPlaylistTitle.trim()), description: newPlaylistDescription.trim() }
+        : {
+          id: `playlist-${Date.now()}`,
+          name: newPlaylistTitle.trim(),
+          description: newPlaylistDescription.trim(),
+          updatedAt: new Date().toLocaleDateString(),
+          coverArt: undefined,
+          tracks: [],
+        };
+      const updated = [newPlaylist, ...playlists];
+      savePlaylists(updated);
+      setNewPlaylistTitle('');
+      setNewPlaylistDescription('');
+      setIsNewPlaylistOpen(false);
+      setSelectedPlaylist(newPlaylist);
+      setLibraryScreen('PlaylistDetail');
+    } catch (error) {
+      Alert.alert('Could Not Create Playlist', error instanceof Error ? error.message : 'Playlist creation failed.');
+    }
   }
 
   // Add a track to an existing playlist
-  function addTrackToPlaylist(track: Track, playlist: Playlist) {
+  async function addTrackToPlaylist(track: Track, playlist: Playlist) {
     const alreadyIn = playlist.tracks.some((t) => t.id === track.id);
     if (alreadyIn) {
       Alert.alert('Already Added', `"${track.title}" is already in "${playlist.name}".`);
+      return;
+    }
+    if (/^\d+$/.test(playlist.id) && !client) {
+      Alert.alert('NAS Required', 'Connect to your NAS to update this shared playlist.');
       return;
     }
     const updatedPlaylist: Playlist = {
@@ -439,25 +473,44 @@ function MainApp() {
       tracks: [...playlist.tracks, track],
       updatedAt: new Date().toLocaleDateString(),
     };
-    const updated = playlists.map((p) => (p.id === playlist.id ? updatedPlaylist : p));
-    savePlaylists(updated);
-    // Keep selectedPlaylist in sync
-    if (selectedPlaylist?.id === playlist.id) setSelectedPlaylist(updatedPlaylist);
+    try {
+      let savedPlaylist = updatedPlaylist;
+      if (client && /^\d+$/.test(playlist.id)) {
+        await client.setPlaylistTracks(playlist.id, updatedPlaylist.tracks);
+        savedPlaylist = await client.playlist(playlist.id);
+      }
+      const updated = playlists.map((p) => (p.id === playlist.id ? savedPlaylist : p));
+      savePlaylists(updated);
+      if (selectedPlaylist?.id === playlist.id) setSelectedPlaylist(savedPlaylist);
+    } catch (error) {
+      Alert.alert('Could Not Add Track', error instanceof Error ? error.message : 'Playlist update failed.');
+    }
   }
 
   // Remove a track from the current playlist
-  function removeTrackFromPlaylist(track: Track) {
+  async function removeTrackFromPlaylist(track: Track) {
     if (!selectedPlaylist) return;
+    if (/^\d+$/.test(selectedPlaylist.id) && !client) {
+      Alert.alert('NAS Required', 'Connect to your NAS to update this shared playlist.');
+      return;
+    }
     const updatedPlaylist: Playlist = {
       ...selectedPlaylist,
       tracks: selectedPlaylist.tracks.filter((t) => t.id !== track.id),
       updatedAt: new Date().toLocaleDateString(),
     };
-    const updated = playlists.map((p) =>
-      p.id === selectedPlaylist.id ? updatedPlaylist : p
-    );
-    savePlaylists(updated);
-    setSelectedPlaylist(updatedPlaylist);
+    try {
+      let savedPlaylist = updatedPlaylist;
+      if (client && /^\d+$/.test(selectedPlaylist.id)) {
+        await client.setPlaylistTracks(selectedPlaylist.id, updatedPlaylist.tracks);
+        savedPlaylist = await client.playlist(selectedPlaylist.id);
+      }
+      const updated = playlists.map((p) => p.id === selectedPlaylist.id ? savedPlaylist : p);
+      savePlaylists(updated);
+      setSelectedPlaylist(savedPlaylist);
+    } catch (error) {
+      Alert.alert('Could Not Remove Track', error instanceof Error ? error.message : 'Playlist update failed.');
+    }
   }
 
   // Delete a playlist entirely
@@ -470,32 +523,49 @@ function MainApp() {
         {
           text: 'Delete',
           style: 'destructive',
-          onPress: () => {
-            const updated = playlists.filter((p) => p.id !== playlist.id);
-            savePlaylists(updated);
-            setLibraryScreen('Playlists');
-            setSelectedPlaylist(null);
-          },
+          onPress: () => void (async () => {
+            try {
+              if (/^\d+$/.test(playlist.id)) {
+                if (!client) throw new Error('Connect to your NAS to delete this shared playlist.');
+                await client.deletePlaylist(playlist.id);
+              }
+              const updated = playlists.filter((p) => p.id !== playlist.id);
+              savePlaylists(updated);
+              setLibraryScreen('Playlists');
+              setSelectedPlaylist(null);
+            } catch (error) {
+              Alert.alert('Could Not Delete Playlist', error instanceof Error ? error.message : 'Playlist deletion failed.');
+            }
+          })(),
         },
       ]
     );
   }
 
   // Rename a playlist
-  function handleRenamePlaylist() {
+  async function handleRenamePlaylist() {
     if (!selectedPlaylist || !renamePlaylistTitle.trim()) return;
-    const updatedPlaylist: Playlist = {
-      ...selectedPlaylist,
-      name: renamePlaylistTitle.trim(),
-      updatedAt: new Date().toLocaleDateString(),
-    };
-    const updated = playlists.map((p) =>
-      p.id === selectedPlaylist.id ? updatedPlaylist : p
-    );
-    savePlaylists(updated);
-    setSelectedPlaylist(updatedPlaylist);
-    setRenamePlaylistTitle('');
-    setIsRenamePlaylistOpen(false);
+    if (/^\d+$/.test(selectedPlaylist.id) && !client) {
+      Alert.alert('NAS Required', 'Connect to your NAS to rename this shared playlist.');
+      return;
+    }
+    try {
+      if (client && /^\d+$/.test(selectedPlaylist.id)) {
+        await client.renamePlaylist(selectedPlaylist.id, renamePlaylistTitle.trim());
+      }
+      const updatedPlaylist: Playlist = {
+        ...selectedPlaylist,
+        name: renamePlaylistTitle.trim(),
+        updatedAt: new Date().toLocaleDateString(),
+      };
+      const updated = playlists.map((p) => p.id === selectedPlaylist.id ? updatedPlaylist : p);
+      savePlaylists(updated);
+      setSelectedPlaylist(updatedPlaylist);
+      setRenamePlaylistTitle('');
+      setIsRenamePlaylistOpen(false);
+    } catch (error) {
+      Alert.alert('Could Not Rename Playlist', error instanceof Error ? error.message : 'Playlist rename failed.');
+    }
   }
 
   // ============================================================

@@ -1,0 +1,139 @@
+import asyncio
+import io
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+
+from fastapi import HTTPException, UploadFile
+
+TEST_ROOT = tempfile.TemporaryDirectory(prefix="orbit-drive-tests-")
+os.environ["DATA_ROOT"] = TEST_ROOT.name
+os.environ.pop("MEDIA_ROOT", None)
+os.environ.pop("DB_PATH", None)
+os.environ["API_TOKEN"] = "test-token"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from app import main
+
+
+class DriveFeatureTests(unittest.TestCase):
+    def setUp(self):
+        for path in (main.MEDIA_ROOT, main.IMPORT_ROOT, main.ARTWORK_ROOT, main.DATA_ROOT / "download-cache"):
+            if path.exists():
+                shutil.rmtree(path)
+            path.mkdir(parents=True, exist_ok=True)
+        if main.DB_PATH.exists():
+            main.DB_PATH.unlink()
+        main.initialise()
+
+    def add_media(self, name: str, folder_id: int | None = None) -> int:
+        with main.connection() as db:
+            relative = main.folder_path(db, folder_id) / name
+        path = main.MEDIA_ROOT / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"drive test content")
+        with main.connection() as db:
+            cursor = db.execute(
+                "INSERT INTO media(name, path, kind, size, mime, created_at, folder_id) VALUES(?, ?, 'file', ?, 'text/plain', ?, ?)",
+                (name, relative.as_posix(), path.stat().st_size, "2026-01-01T00:00:00+00:00", folder_id),
+            )
+            db.commit()
+        return int(cursor.lastrowid)
+
+    def test_file_can_be_trashed_and_restored_without_losing_contents(self):
+        media_id = self.add_media("notes.txt")
+
+        main.delete_media(media_id, None)
+
+        self.assertEqual(main.library(kind="file", _=None), [])
+        self.assertEqual(main.list_trash(_=None)[0]["type"], "file")
+        self.assertEqual(main.stats(_=None)["items"], 0)
+
+        main.restore_trash(main.TrashItems(items=[main.DriveItemRef(type="file", id=media_id)]), None)
+
+        self.assertEqual(len(main.library(kind="file", _=None)), 1)
+        self.assertEqual((main.MEDIA_ROOT / "notes.txt").read_bytes(), b"drive test content")
+
+    def test_folder_trash_restores_its_nested_folders_and_files(self):
+        folder = main.create_folder(main.FolderInput(name="Projects"), None)
+        nested = main.create_folder(main.FolderInput(name="Drafts", parent_id=folder["id"]), None)
+        media_id = self.add_media("plan.txt", nested["id"])
+
+        main.delete_folder(folder["id"], None)
+
+        self.assertEqual([item["name"] for item in main.list_trash(_=None)], ["Projects"])
+        main.restore_trash(main.TrashItems(items=[main.DriveItemRef(type="folder", id=folder["id"])]), None)
+        self.assertEqual({item["id"] for item in main.folders(_=None)}, {folder["id"], nested["id"]})
+        self.assertEqual(main.library(kind="file", _=None)[0]["id"], media_id)
+
+    def test_resumable_upload_checks_offsets_and_finalizes(self):
+        session = main.create_upload("draft.txt", 5, None, None)
+        result = main.append_upload(
+            session["id"],
+            offset=0,
+            chunk=UploadFile(filename="chunk.bin", file=io.BytesIO(b"he")),
+            _=None,
+        )
+        self.assertEqual(result["received"], 2)
+        self.assertEqual(main.upload_status(session["id"], None)["received"], 2)
+        with self.assertRaises(HTTPException) as mismatch:
+            main.append_upload(
+                session["id"],
+                offset=0,
+                chunk=UploadFile(filename="chunk.bin", file=io.BytesIO(b"llo")),
+                _=None,
+            )
+        self.assertEqual(mismatch.exception.status_code, 409)
+        result = main.append_upload(
+            session["id"],
+            offset=2,
+            chunk=UploadFile(filename="chunk.bin", file=io.BytesIO(b"llo")),
+            _=None,
+        )
+        self.assertTrue(result["complete"])
+
+        self.assertEqual(main.complete_upload(session["id"], None)["status"], "indexed")
+        self.assertEqual(main.library(kind="file", _=None)[0]["name"], "draft.txt")
+
+    def test_bulk_progress_returns_saved_positions(self):
+        first_id = self.add_media("first.mp4")
+        second_id = self.add_media("second.mp4")
+        main.save_progress(first_id, main.ProgressUpdate(position=42.5), None)
+
+        self.assertEqual(
+            main.get_all_progress(None),
+            [{"media_id": first_id, "position": 42.5}],
+        )
+        self.assertEqual(main.get_progress(second_id, None)["position"], 0)
+
+    def test_permanent_delete_removes_trashed_file_data(self):
+        media_id = self.add_media("remove.txt")
+        main.delete_media(media_id, None)
+
+        result = main.permanently_delete_trash(
+            main.TrashItems(items=[main.DriveItemRef(type="file", id=media_id)]),
+            None,
+        )
+
+        self.assertEqual(result["files"], 1)
+        self.assertFalse((main.MEDIA_ROOT / "remove.txt").exists())
+        self.assertEqual(main.list_trash(_=None), [])
+
+    def test_folder_download_is_a_zip_with_nested_files(self):
+        folder = main.create_folder(main.FolderInput(name="Archive"), None)
+        nested = main.create_folder(main.FolderInput(name="Inside", parent_id=folder["id"]), None)
+        self.add_media("report.txt", nested["id"])
+
+        response = main.download_folder(folder["id"], None)
+        with zipfile.ZipFile(response.path) as archive:
+            self.assertIn("Archive/Inside/report.txt", archive.namelist())
+            self.assertEqual(archive.read("Archive/Inside/report.txt"), b"drive test content")
+        asyncio.run(response.background())
+
+
+if __name__ == "__main__":
+    unittest.main()

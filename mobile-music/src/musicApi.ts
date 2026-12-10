@@ -125,6 +125,59 @@ export class MusicApi {
     return tracks.filter(track => track.kind === 'music').map(track => this.toTrack(track));
   }
 
+  async playlists(): Promise<Playlist[]> {
+    const records = await this.request<Array<{ id: number | string; name: string }>>('/api/playlists');
+    return Promise.all(records.map(record => this.playlist(String(record.id))));
+  }
+
+  async playlist(id: string): Promise<Playlist> {
+    const record = await this.request<{ id: number | string; name: string; items: NasMedia[] }>(
+      `/api/playlists/${encodeURIComponent(id)}`,
+    );
+    return {
+      id: String(record.id),
+      name: record.name,
+      updatedAt: new Date().toLocaleDateString(),
+      tracks: record.items.filter(track => track.kind === 'music').map(track => this.toTrack(track)),
+    };
+  }
+
+  async createPlaylist(name: string): Promise<Playlist> {
+    const record = await this.request<{ id: number | string; name: string }>('/api/playlists', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    });
+    return { id: String(record.id), name: record.name, updatedAt: new Date().toLocaleDateString(), tracks: [] };
+  }
+
+  async renamePlaylist(id: string, name: string): Promise<void> {
+    await this.request(`/api/playlists/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    });
+  }
+
+  async deletePlaylist(id: string): Promise<void> {
+    await this.request(`/api/playlists/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  async setPlaylistTracks(id: string, tracks: Track[]): Promise<void> {
+    const mediaIds = tracks.map(track => {
+      const mediaId = Number(track.id);
+      if (!Number.isSafeInteger(mediaId) || mediaId <= 0) {
+        throw new Error(`Track "${track.title}" does not have a valid NAS media ID.`);
+      }
+      return mediaId;
+    });
+    await this.request(`/api/playlists/${encodeURIComponent(id)}/items`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ media_ids: mediaIds }),
+    });
+  }
+
   async setFavorite(id: string, liked: boolean): Promise<void> {
     await this.request(`/api/favorites/${encodeURIComponent(id)}`, { method: liked ? 'POST' : 'DELETE' });
   }

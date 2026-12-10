@@ -26,7 +26,7 @@ Copy `nas/.env.example` to `nas/.env` to see the server settings. Keep provider 
 
 ## Web workspaces
 
-- **Drive** browses all files and folders, with folder creation, moving, renaming, deletion, previews, search, and uploads.
+- **Drive** browses nested folders with consistent file-format and folder thumbnails, grid/list layouts, global search, type/size/date filters, and storage usage. Create, rename, move, drag/drop, and download folders as ZIP archives. Upload individual files or complete folder trees from the web with a resumable progress queue, retry, and cancel controls. Select multiple items for move, download, favorite, or trash actions; deleted items can be restored or permanently removed from Trash.
 - **Music** filters audio items and supports playback, favorites, and metadata editing. Selecting multiple songs searches each filename, shows the suggested title, artist, and album together, and lets you choose which tracks to upload.
 - **Movies** filters video items and supports playback, favorites, and movie or TV-show classification. Selecting multiple videos searches their filenames and shows suggested titles, type, year, and genre together, letting you choose which videos to upload.
 - **Overview** shows host performance telemetry, disk usage, and catalog counts, and provides library scan, database backup, and recent activity tools.
@@ -36,6 +36,8 @@ Changes go through the shared API, so the web interface and mobile apps see the 
 ## Mobile apps
 
 Each client has its own `.env` with the shared server URL. Set `EXPO_PUBLIC_API_URL` to the laptop's LAN URL and `EXPO_PUBLIC_API_TOKEN` to the same value as `API_TOKEN` in `nas/.env` if you changed the development default.
+
+The Mobile Drive app supports nested folders, thumbnails for common file types, search and type/size/date filters, multi-select move/download/favorite/trash actions, ZIP folder downloads, and a resumable upload queue with progress, retry, and cancellation. The native document picker uploads selected files into the current folder.
 
 ```sh
 cd mobile-drive && npm install && npx expo start

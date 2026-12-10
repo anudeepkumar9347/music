@@ -1,0 +1,771 @@
+import {
+  AuditLogEntry,
+  ConnectionConfig,
+  DriveNode,
+  HostSnapshot,
+  MetricPoint,
+  MovieItem,
+  MusicPlaylist,
+  MusicTrack,
+  TimeRange,
+} from '../types/nas';
+import { inferDriveKind } from '../utils/format';
+
+const OFFLINE_CACHE_KEY = 'homevault_live_offline_cache_v2';
+const COVER_COLORS = ['#18181B', '#3F3F46', '#27272A', '#3B2F2F', '#4C1D24'];
+
+export interface LiveCacheSnapshot {
+  cachedAt: string;
+  serverUrl: string;
+  host?: Partial<HostSnapshot>;
+  driveNodes?: DriveNode[];
+  musicTracks?: MusicTrack[];
+  playlists?: MusicPlaylist[];
+  movies?: MovieItem[];
+}
+
+interface RequestOptions {
+  method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+  body?: unknown;
+  retries?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+interface MediaRecord {
+  id: number;
+  kind: string;
+  name: string;
+  path?: string | null;
+  mime?: string | null;
+  size?: number | null;
+  folder_id?: number | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  deleted_at?: string | null;
+  title?: string | null;
+  artist?: string | null;
+  album?: string | null;
+  language?: string | null;
+  genre?: string | null;
+  description?: string | null;
+  release_date?: string | null;
+  media_type?: string | null;
+  duration?: number | null;
+  resolution?: string | null;
+  artwork_path?: string | null;
+  artwork_url?: string | null;
+  [key: string]: unknown;
+}
+
+interface FolderRecord {
+  id: number;
+  name: string;
+  parent_id: number | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  deleted_at?: string | null;
+  type?: string;
+}
+
+interface MetricsRecord {
+  timestamp: string;
+  epoch: number;
+  cpu_percent: number;
+  cpu_cores: number;
+  cpu_temperature_c: number | null;
+  memory_total_bytes: number;
+  memory_used_bytes: number;
+  memory_available_bytes: number;
+  uptime_seconds: number;
+  load_1m: number;
+  load_5m: number;
+  load_15m: number;
+  network_rx_bytes_per_sec: number;
+  network_tx_bytes_per_sec: number;
+  disk_read_bytes_per_sec: number;
+  disk_write_bytes_per_sec: number;
+}
+
+interface MetricsResponse {
+  current: MetricsRecord | null;
+  history: MetricsRecord[];
+}
+
+interface StatsRecord {
+  items: number;
+  bytes: number;
+  free_bytes: number;
+  total_bytes: number;
+}
+
+export interface UploadMetadata {
+  title?: string;
+  artist?: string;
+  album?: string;
+  language?: string;
+  genre?: string;
+  description?: string;
+  release_date?: string;
+  media_type?: 'movie' | 'show';
+  artwork_url?: string;
+}
+
+class ApiResponseError extends Error {
+  constructor(
+    message: string,
+    readonly status: number
+  ) {
+    super(message);
+    this.name = 'ApiResponseError';
+  }
+}
+
+export function readOfflineCache(): LiveCacheSnapshot | null {
+  try {
+    const raw = window.localStorage.getItem(OFFLINE_CACHE_KEY);
+    return raw ? (JSON.parse(raw) as LiveCacheSnapshot) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function writeOfflineCache(snapshot: LiveCacheSnapshot) {
+  try {
+    window.localStorage.setItem(OFFLINE_CACHE_KEY, JSON.stringify(snapshot));
+  } catch {
+    // Keep the live session usable when browser storage is unavailable or full.
+  }
+}
+
+function apiUrl(config: Pick<ConnectionConfig, 'serverUrl'>, path: string): string {
+  const baseUrl = config.serverUrl.replace(/\/+$/, '');
+  return `${baseUrl}${path.startsWith('/') ? path : `/${path}`}`;
+}
+
+function withToken(config: Pick<ConnectionConfig, 'serverUrl' | 'accessToken'>, path: string): string {
+  const url = new URL(apiUrl(config, path), window.location.origin);
+  url.searchParams.set('token', config.accessToken);
+  return url.toString();
+}
+
+export async function nasFetch<T>(
+  config: Pick<ConnectionConfig, 'serverUrl' | 'accessToken'>,
+  path: string,
+  options: RequestOptions = {}
+): Promise<T> {
+  const { method = 'GET', body, retries = 2, timeoutMs = 4500, signal } = options;
+  let lastError: Error = new Error('Unknown NAS request failure');
+
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    const abortFromCaller = () => controller.abort();
+    signal?.addEventListener('abort', abortFromCaller, { once: true });
+
+    try {
+      if (signal?.aborted) throw new Error('NAS request was cancelled.');
+      const headers: Record<string, string> = {
+        Authorization: `Bearer ${config.accessToken}`,
+        Accept: 'application/json',
+      };
+      let payload: BodyInit | undefined;
+      if (body instanceof FormData) {
+        payload = body;
+      } else if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+        payload = JSON.stringify(body);
+      }
+
+      const response = await fetch(apiUrl(config, path), {
+        method,
+        headers,
+        body: payload,
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`;
+        try {
+          const errorBody = (await response.json()) as { detail?: unknown };
+          if (typeof errorBody.detail === 'string') detail = errorBody.detail;
+        } catch {
+          // Use the HTTP status when the server does not return JSON.
+        }
+        throw new ApiResponseError(`NAS API ${method} ${path} failed: ${detail}`, response.status);
+      }
+
+      if (response.status === 204) return undefined as T;
+      return (await response.json()) as T;
+    } catch (error) {
+      lastError = error instanceof Error ? error : new Error('Network error');
+      if (signal?.aborted) throw lastError;
+      if (error instanceof ApiResponseError && error.status < 500) throw error;
+      if (attempt < retries) {
+        await new Promise((resolve) => window.setTimeout(resolve, 350 * 2 ** attempt));
+      }
+    } finally {
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', abortFromCaller);
+    }
+  }
+
+  throw lastError;
+}
+
+function numericId(value: string, prefix: 'folder' | 'media' | 'playlist' = 'media'): number {
+  const raw = value.startsWith(`${prefix}-`) ? value.slice(prefix.length + 1) : value;
+  const id = Number(raw);
+  if (!Number.isSafeInteger(id) || id < 1) throw new Error(`Invalid ${prefix} ID: ${value}`);
+  return id;
+}
+
+function mediaStreamUrl(config: ConnectionConfig, id: number): string {
+  return withToken(config, `/api/media/${id}`);
+}
+
+function mapFolder(folder: FolderRecord, trashed = false): DriveNode {
+  return {
+    id: `folder-${folder.id}`,
+    parentId: folder.parent_id === null ? null : `folder-${folder.parent_id}`,
+    name: folder.name,
+    kind: 'folder',
+    extension: '',
+    mimeType: 'inode/directory',
+    size: 0,
+    createdAt: folder.created_at || '',
+    updatedAt: folder.updated_at || folder.created_at || '',
+    isFavorite: false,
+    isTrashed: trashed || Boolean(folder.deleted_at),
+    trashedAt: folder.deleted_at,
+  };
+}
+
+function mapMediaToDrive(
+  config: ConnectionConfig,
+  media: MediaRecord,
+  favoriteIds: Set<number>,
+  trashed = false
+): DriveNode {
+  const inferred = inferDriveKind(media.name, media.mime || '');
+  const streamUrl = mediaStreamUrl(config, media.id);
+  const artworkUrl = media.artwork_path ? withToken(config, `/api/artwork/${media.id}`) : undefined;
+  return {
+    id: `media-${media.id}`,
+    parentId: media.folder_id === null || media.folder_id === undefined ? null : `folder-${media.folder_id}`,
+    name: media.name,
+    kind: inferred.kind,
+    extension: inferred.extension,
+    mimeType: media.mime || 'application/octet-stream',
+    size: media.size || 0,
+    createdAt: media.created_at || '',
+    updatedAt: media.updated_at || media.created_at || '',
+    isFavorite: favoriteIds.has(media.id),
+    isTrashed: trashed || Boolean(media.deleted_at),
+    trashedAt: media.deleted_at,
+    thumbnailUrl: artworkUrl,
+    previewUrl: streamUrl,
+    duration: media.duration || undefined,
+  };
+}
+
+function mapMusicTrack(config: ConnectionConfig, media: MediaRecord, favoriteIds: Set<number>): MusicTrack {
+  const folderPath = media.path?.split('/').slice(0, -1).join('/') || '';
+  return {
+    id: String(media.id),
+    fileName: media.name,
+    folderPath,
+    size: media.size || 0,
+    addedAt: media.created_at || '',
+    title: media.title || media.name.replace(/\.[^.]+$/, ''),
+    artist: media.artist || '',
+    album: media.album || '',
+    language: media.language || '',
+    genre: media.genre || '',
+    releaseDate: media.release_date || '',
+    description: media.description || '',
+    artworkUrl: media.artwork_path ? withToken(config, `/api/artwork/${media.id}`) : undefined,
+    accentSeed: COVER_COLORS[media.id % COVER_COLORS.length],
+    audioUrl: mediaStreamUrl(config, media.id),
+    duration: media.duration || 0,
+    isLiked: favoriteIds.has(media.id),
+    lyrics: typeof media.lyrics === 'string' ? media.lyrics : undefined,
+  };
+}
+
+function mapMovie(config: ConnectionConfig, media: MediaRecord, favoriteIds: Set<number>): MovieItem {
+  const folderPath = media.path?.split('/').slice(0, -1).join('/') || '';
+  return {
+    id: String(media.id),
+    fileName: media.name,
+    folderPath,
+    size: media.size || 0,
+    addedAt: media.created_at || '',
+    title: media.title || media.name.replace(/\.[^.]+$/, ''),
+    mediaType: media.media_type === 'show' ? 'tv' : 'movie',
+    language: media.language || '',
+    genre: media.genre || '',
+    releaseDate: media.release_date || '',
+    synopsis: media.description || '',
+    posterUrl: media.artwork_path ? withToken(config, `/api/artwork/${media.id}`) : undefined,
+    accentSeed: COVER_COLORS[media.id % COVER_COLORS.length],
+    videoUrl: mediaStreamUrl(config, media.id),
+    duration: media.duration || 0,
+    resolution: media.resolution || '',
+    watchedSeconds: 0,
+    watched: false,
+    inWatchlist: favoriteIds.has(media.id),
+  };
+}
+
+function metricsToPoints(history: MetricsRecord[], stats: StatsRecord): MetricPoint[] {
+  const usedBytes = Math.max(0, stats.total_bytes - stats.free_bytes);
+  return history.map((point) => {
+    const timestamp = point.epoch * 1000;
+    return {
+      label: new Date(timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      timestamp,
+      cpuTemp: point.cpu_temperature_c,
+      netRx: (point.network_rx_bytes_per_sec * 8) / 1_000_000,
+      netTx: (point.network_tx_bytes_per_sec * 8) / 1_000_000,
+      diskRead: point.disk_read_bytes_per_sec / 1024 ** 2,
+      diskWrite: point.disk_write_bytes_per_sec / 1024 ** 2,
+      cpuUtil: point.cpu_percent,
+      load1: point.load_1m,
+      load5: point.load_5m,
+      load15: point.load_15m,
+      memUsedGB: point.memory_used_bytes / 1024 ** 3,
+      memAvailGB: point.memory_available_bytes / 1024 ** 3,
+      fsUsedTB: usedBytes / 1024 ** 4,
+      fsAvailTB: stats.free_bytes / 1024 ** 4,
+    };
+  });
+}
+
+function rangeHours(range: TimeRange): number {
+  return Number.parseInt(range, 10);
+}
+
+function appendArtwork(form: FormData, artworkUrl: string | undefined) {
+  if (!artworkUrl) return;
+  if (artworkUrl.startsWith('data:')) {
+    const match = artworkUrl.match(/^data:([^;,]+);base64,(.+)$/);
+    if (!match) throw new Error('Artwork data is not a valid base64 image.');
+    const bytes = Uint8Array.from(atob(match[2]), (char) => char.charCodeAt(0));
+    form.append('artwork', new Blob([bytes], { type: match[1] }), 'artwork');
+  } else if (/^https?:\/\//i.test(artworkUrl)) {
+    form.append('artwork_url', artworkUrl);
+  }
+}
+
+function postFile(
+  config: ConnectionConfig,
+  file: File,
+  folderId: string | null,
+  onProgress: (percent: number) => void,
+  metadata?: UploadMetadata
+): Promise<{ status: string; name: string }> {
+  const url = new URL(apiUrl(config, '/api/upload'), window.location.origin);
+  if (folderId) url.searchParams.set('folder_id', String(numericId(folderId, 'folder')));
+  const form = new FormData();
+  form.append('file', file, file.name);
+  if (metadata) {
+    const editedFields = Object.keys(metadata).filter((key) => key !== 'artwork_url');
+    form.append('metadata_confirmed', 'true');
+    form.append('metadata_provider', 'manual');
+    form.append('edited_fields', JSON.stringify(editedFields));
+    for (const [key, value] of Object.entries(metadata)) {
+      if (key !== 'artwork_url' && value !== undefined) form.append(key, value);
+    }
+    appendArtwork(form, metadata.artwork_url);
+  }
+
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open('POST', url.toString());
+    request.setRequestHeader('Authorization', `Bearer ${config.accessToken}`);
+    request.upload.onprogress = (event) => {
+      if (event.lengthComputable) onProgress(Math.min(100, (event.loaded / event.total) * 100));
+    };
+    request.onerror = () => reject(new Error('Network error while uploading.'));
+    request.onabort = () => reject(new Error('Upload was cancelled.'));
+    request.onload = () => {
+      let response: { status?: string; name?: string; detail?: string };
+      try {
+        response = JSON.parse(request.responseText) as typeof response;
+      } catch {
+        reject(new Error(`Upload failed (HTTP ${request.status}); the server returned an invalid response.`));
+        return;
+      }
+      if (request.status < 200 || request.status >= 300) {
+        reject(new Error(response.detail || `Upload failed (HTTP ${request.status}).`));
+        return;
+      }
+      onProgress(100);
+      resolve({ status: response.status || 'indexed', name: response.name || file.name });
+    };
+    request.send(form);
+  });
+}
+
+async function getSystemData(config: ConnectionConfig, range: TimeRange) {
+  const [snapshot, stats] = await Promise.all([
+    nasFetch<MetricsResponse>(config, `/api/system/metrics?range_hours=${rangeHours(range)}`),
+    nasFetch<StatsRecord>(config, '/api/stats'),
+  ]);
+  const current = snapshot.current;
+  const hostName = new URL(config.serverUrl).hostname;
+  const usedBytes = Math.max(0, stats.total_bytes - stats.free_bytes);
+  const temperature = current?.cpu_temperature_c ?? null;
+  const host: HostSnapshot = {
+    status: 'online',
+    hostname: hostName,
+    osVersion: 'Unknown',
+    ipAddress: hostName,
+    cpuUtilization: current?.cpu_percent || 0,
+    cpuCores: current?.cpu_cores || 0,
+    cpuTempC: temperature,
+    sensorAvailable: temperature !== null,
+    memoryUsedBytes: current?.memory_used_bytes || 0,
+    memoryTotalBytes: current?.memory_total_bytes || 0,
+    storageUsedBytes: usedBytes,
+    storageTotalBytes: stats.total_bytes,
+    uptimeSeconds: current?.uptime_seconds || 0,
+    activeStreams: 0,
+    networkRxMbps: current ? (current.network_rx_bytes_per_sec * 8) / 1_000_000 : 0,
+    networkTxMbps: current ? (current.network_tx_bytes_per_sec * 8) / 1_000_000 : 0,
+    diskReadMBs: current ? current.disk_read_bytes_per_sec / 1024 ** 2 : 0,
+    diskWriteMBs: current ? current.disk_write_bytes_per_sec / 1024 ** 2 : 0,
+    loadAvg: current ? [current.load_1m, current.load_5m, current.load_15m] : [0, 0, 0],
+  };
+  return { host, metrics: metricsToPoints(snapshot.history, stats) };
+}
+
+function auditCategory(action: string): AuditLogEntry['category'] {
+  if (action.startsWith('media.') || action.startsWith('folder.') || action.startsWith('trash.')) return 'drive';
+  if (action.startsWith('playlist.')) return 'music';
+  if (action.startsWith('database.')) return 'system';
+  return 'system';
+}
+
+export const liveNasApi = {
+  getSystemStatus: async (config: ConnectionConfig) => (await getSystemData(config, '6h')).host,
+  getMetrics: async (config: ConnectionConfig, range: TimeRange) => (await getSystemData(config, range)).metrics,
+  getSystemData,
+
+  getAuditLog: async (config: ConnectionConfig): Promise<AuditLogEntry[]> => {
+    const rows = await nasFetch<Array<{ id: number; action: string; subject: string; created_at: string }>>(
+      config,
+      '/api/audit?limit=50'
+    );
+    return rows.map((row) => ({
+      id: String(row.id),
+      timestamp: row.created_at,
+      category: auditCategory(row.action),
+      action: row.action,
+      detail: row.subject,
+      status: 'ok',
+    }));
+  },
+
+  getDriveNodes: async (config: ConnectionConfig): Promise<DriveNode[]> => {
+    const [media, folders, favorites] = await Promise.all([
+      nasFetch<MediaRecord[]>(config, '/api/library'),
+      nasFetch<FolderRecord[]>(config, '/api/folders'),
+      nasFetch<MediaRecord[]>(config, '/api/favorites'),
+    ]);
+    const favoriteIds = new Set(favorites.map((row) => row.id));
+    const foldersById = new Map(folders.map((folder) => [folder.id, folder]));
+    const mediaKindsByFolder = new Map<number, Set<string>>();
+    for (const row of media) {
+      let folderId = row.folder_id;
+      const visited = new Set<number>();
+      while (folderId !== null && folderId !== undefined && !visited.has(folderId)) {
+        visited.add(folderId);
+        const kinds = mediaKindsByFolder.get(folderId) ?? new Set<string>();
+        kinds.add(row.kind);
+        mediaKindsByFolder.set(folderId, kinds);
+        folderId = foldersById.get(folderId)?.parent_id ?? null;
+      }
+    }
+    const driveFolders = folders.filter((folder) => {
+      const kinds = mediaKindsByFolder.get(folder.id);
+      if (kinds?.has('file')) return true;
+      if (kinds && kinds.size > 0) return false;
+      let parentId = folder.parent_id;
+      const visited = new Set<number>();
+      while (parentId !== null && !visited.has(parentId)) {
+        visited.add(parentId);
+        const parentKinds = mediaKindsByFolder.get(parentId);
+        if (parentKinds?.has('music') || parentKinds?.has('movie')) return false;
+        parentId = foldersById.get(parentId)?.parent_id ?? null;
+      }
+      return true;
+    });
+    return [
+      ...driveFolders.map((folder) => mapFolder(folder)),
+      ...media.filter((row) => row.kind === 'file').map((row) => mapMediaToDrive(config, row, favoriteIds)),
+    ];
+  },
+
+  getTrashNodes: async (config: ConnectionConfig): Promise<DriveNode[]> => {
+    const [trash, favorites] = await Promise.all([
+      nasFetch<Array<MediaRecord | FolderRecord>>(config, '/api/trash'),
+      nasFetch<MediaRecord[]>(config, '/api/favorites'),
+    ]);
+    const favoriteIds = new Set(favorites.map((row) => row.id));
+    const driveTrash = trash.filter((row) =>
+      ('type' in row && row.type === 'folder') || ('kind' in row && row.kind === 'file')
+    );
+    const trashedNodes = driveTrash.map((row) =>
+      'type' in row && row.type === 'folder'
+        ? mapFolder(row as FolderRecord, true)
+        : mapMediaToDrive(config, row as MediaRecord, favoriteIds, true)
+    );
+    return trashedNodes;
+  },
+
+  createFolder: async (config: ConnectionConfig, parentId: string | null, name: string) => {
+    const folder = await nasFetch<FolderRecord>(config, '/api/folders', {
+      method: 'POST',
+      body: { parent_id: parentId ? numericId(parentId, 'folder') : null, name },
+    });
+    return mapFolder(folder);
+  },
+
+  renameNode: (config: ConnectionConfig, id: string, name: string) => {
+    if (id.startsWith('folder-')) {
+      return nasFetch<FolderRecord>(config, `/api/folders/${numericId(id, 'folder')}`, {
+        method: 'PATCH',
+        body: { name },
+      });
+    }
+    return nasFetch<MediaRecord>(config, `/api/media/${numericId(id)}`, {
+      method: 'PATCH',
+      body: { name },
+    });
+  },
+
+  moveNodes: async (config: ConnectionConfig, ids: string[], targetFolderId: string | null) => {
+    const folderId = targetFolderId ? numericId(targetFolderId, 'folder') : null;
+    await Promise.all(
+      ids.map((id) =>
+        id.startsWith('folder-')
+          ? nasFetch(config, `/api/folders/${numericId(id, 'folder')}`, {
+              method: 'PATCH',
+              body: { parent_id: folderId },
+            })
+          : nasFetch(config, `/api/media/${numericId(id)}`, {
+              method: 'PATCH',
+              body: { folder_id: folderId },
+            })
+      )
+    );
+  },
+
+  trashNodes: async (config: ConnectionConfig, ids: string[]) => {
+    await Promise.all(
+      ids.map((id) =>
+        id.startsWith('folder-')
+          ? nasFetch(config, `/api/folders/${numericId(id, 'folder')}`, { method: 'DELETE' })
+          : nasFetch(config, `/api/media/${numericId(id)}`, { method: 'DELETE' })
+      )
+    );
+  },
+
+  restoreNodes: (config: ConnectionConfig, ids: string[]) =>
+    nasFetch(config, '/api/trash/restore', {
+      method: 'POST',
+      body: {
+        items: ids.map((id) => ({
+          id: numericId(id, id.startsWith('folder-') ? 'folder' : 'media'),
+          type: id.startsWith('folder-') ? 'folder' : 'file',
+        })),
+      },
+    }),
+
+  permanentlyDeleteNodes: (config: ConnectionConfig, ids: string[]) =>
+    nasFetch(config, '/api/trash/permanent', {
+      method: 'POST',
+      body: {
+        items: ids.map((id) => ({
+          id: numericId(id, id.startsWith('folder-') ? 'folder' : 'media'),
+          type: id.startsWith('folder-') ? 'folder' : 'file',
+        })),
+      },
+    }),
+
+  emptyTrash: (config: ConnectionConfig) => nasFetch(config, '/api/trash', { method: 'DELETE' }),
+
+  setFavorite: (config: ConnectionConfig, id: string, enabled: boolean) => {
+    const mediaId = numericId(id, id.startsWith('media-') ? 'media' : 'media');
+    return nasFetch(config, `/api/favorites/${mediaId}`, { method: enabled ? 'POST' : 'DELETE' });
+  },
+
+  getMusicTracks: async (config: ConnectionConfig): Promise<MusicTrack[]> => {
+    const [rows, favorites] = await Promise.all([
+      nasFetch<MediaRecord[]>(config, '/api/library?kind=music'),
+      nasFetch<MediaRecord[]>(config, '/api/favorites'),
+    ]);
+    const favoriteIds = new Set(favorites.map((row) => row.id));
+    return rows.map((row) => mapMusicTrack(config, row, favoriteIds));
+  },
+
+  getPlaylists: async (config: ConnectionConfig): Promise<MusicPlaylist[]> => {
+    const rows = await nasFetch<Array<{ id: number; name: string; created_at?: string }>>(config, '/api/playlists');
+    return Promise.all(
+      rows.map(async (row) => {
+        const detail = await nasFetch<{ id: number; name: string; items: MediaRecord[] }>(
+          config,
+          `/api/playlists/${row.id}`
+        );
+        return {
+          id: String(row.id),
+          name: row.name,
+          createdAt: row.created_at || '',
+          trackIds: detail.items.map((item) => String(item.id)),
+        };
+      })
+    );
+  },
+
+  createPlaylist: async (config: ConnectionConfig, name: string): Promise<MusicPlaylist> => {
+    const row = await nasFetch<{ id: number; name: string }>(config, '/api/playlists', {
+      method: 'POST',
+      body: { name },
+    });
+    return { id: String(row.id), name: row.name, createdAt: new Date().toISOString(), trackIds: [] };
+  },
+
+  renamePlaylist: (config: ConnectionConfig, id: string, name: string) =>
+    nasFetch(config, `/api/playlists/${numericId(id, 'playlist')}`, { method: 'PATCH', body: { name } }),
+
+  deletePlaylist: (config: ConnectionConfig, id: string) =>
+    nasFetch(config, `/api/playlists/${numericId(id, 'playlist')}`, { method: 'DELETE' }),
+
+  setPlaylistItems: (config: ConnectionConfig, id: string, trackIds: string[]) =>
+    nasFetch(config, `/api/playlists/${numericId(id, 'playlist')}/items`, {
+      method: 'PUT',
+      body: { media_ids: trackIds.map((trackId) => numericId(trackId)) },
+    }),
+
+  getMovies: async (config: ConnectionConfig): Promise<MovieItem[]> => {
+    const [movies, shows, favorites] = await Promise.all([
+      nasFetch<MediaRecord[]>(config, '/api/library?kind=movie'),
+      nasFetch<MediaRecord[]>(config, '/api/library?kind=show'),
+      nasFetch<MediaRecord[]>(config, '/api/favorites'),
+    ]);
+    const favoriteIds = new Set(favorites.map((row) => row.id));
+    const records = [...movies, ...shows];
+    const movieItems = records.map((row) => mapMovie(config, row, favoriteIds));
+    let progressRows: Array<{ media_id: number; position: number }>;
+    try {
+      progressRows = await nasFetch<Array<{ media_id: number; position: number }>>(config, '/api/progress');
+    } catch (error) {
+      if (!(error instanceof ApiResponseError) || error.status !== 404) throw error;
+      progressRows = [];
+      for (let index = 0; index < records.length; index += 8) {
+        const batch = await Promise.all(
+          records.slice(index, index + 8).map(async (record) => ({
+            media_id: record.id,
+            ...(await nasFetch<{ position: number }>(config, `/api/progress/${record.id}`)),
+          }))
+        );
+        progressRows.push(...batch);
+      }
+    }
+    const progressById = new Map(progressRows.map((row) => [row.media_id, row.position]));
+    return movieItems.map((movie, index) => {
+      const watchedSeconds = progressById.get(records[index].id) || 0;
+      return {
+        ...movie,
+        watchedSeconds,
+        watched: movie.duration > 0 && watchedSeconds >= movie.duration * 0.94,
+      };
+    });
+  },
+
+  updateMedia: (config: ConnectionConfig, id: string, changes: Record<string, unknown>) =>
+    nasFetch(config, `/api/media/${numericId(id)}`, { method: 'PATCH', body: changes }),
+
+  deleteMedia: (config: ConnectionConfig, id: string) =>
+    nasFetch(config, `/api/media/${numericId(id)}`, { method: 'DELETE' }),
+
+  saveMovieProgress: (config: ConnectionConfig, id: string, position: number) =>
+    nasFetch(config, `/api/progress/${numericId(id)}`, {
+      method: 'PUT',
+      body: { position },
+    }),
+
+  getMovieProgress: (config: ConnectionConfig, id: string) =>
+    nasFetch<{ position: number }>(config, `/api/progress/${numericId(id)}`),
+
+  lookupMetadata: (config: ConnectionConfig, fileName: string, kind: 'music' | 'movie') => {
+    const query = new URLSearchParams({ filename: fileName, kind });
+    return nasFetch<Record<string, unknown>>(config, `/api/metadata/lookup?${query.toString()}`);
+  },
+
+  uploadFile: async (
+    config: ConnectionConfig,
+    file: File,
+    folderId: string | null,
+    onProgress: (percent: number) => void,
+    options: {
+      uploadId?: string;
+      signal?: AbortSignal;
+      onUploadId?: (uploadId: string) => void;
+    } = {}
+  ): Promise<{ status: string; name: string; uploadId: string }> => {
+    let uploadId = options.uploadId;
+    let offset = 0;
+    if (uploadId) {
+      const state = await nasFetch<{ received: number }>(config, `/api/uploads/${encodeURIComponent(uploadId)}`, {
+        signal: options.signal,
+      });
+      offset = state.received;
+    } else {
+      const query = new URLSearchParams({ name: file.name, total: String(file.size) });
+      if (folderId) query.set('folder_id', String(numericId(folderId, 'folder')));
+      const session = await nasFetch<{ id: string; received: number }>(
+        config,
+        `/api/uploads?${query.toString()}`,
+        { method: 'POST', signal: options.signal }
+      );
+      uploadId = session.id;
+      offset = session.received;
+      options.onUploadId?.(uploadId);
+    }
+
+    const chunkSize = 4 * 1024 * 1024;
+    while (offset < file.size) {
+      if (options.signal?.aborted) throw new Error('Upload was cancelled.');
+      const end = Math.min(file.size, offset + chunkSize);
+      const form = new FormData();
+      form.append('chunk', file.slice(offset, end, file.name), file.name);
+      const result = await nasFetch<{ received: number }>(
+        config,
+        `/api/uploads/${encodeURIComponent(uploadId)}?offset=${offset}`,
+        { method: 'PATCH', body: form, signal: options.signal, timeoutMs: 30000 }
+      );
+      offset = result.received;
+      onProgress(Math.min(100, (offset / file.size) * 100));
+    }
+
+    const completed = await nasFetch<{ status: string; name: string }>(
+      config,
+      `/api/uploads/${encodeURIComponent(uploadId)}/complete`,
+      { method: 'POST', signal: options.signal, timeoutMs: 30000 }
+    );
+    return { ...completed, uploadId };
+  },
+
+  uploadMedia: (
+    config: ConnectionConfig,
+    file: File,
+    metadata: UploadMetadata,
+    onProgress: (percent: number) => void
+  ): Promise<{ status: string; name: string }> => postFile(config, file, null, onProgress, metadata),
+
+  cancelUpload: (config: ConnectionConfig, uploadId: string) =>
+    nasFetch(config, `/api/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE' }),
+};

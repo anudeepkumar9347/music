@@ -8,8 +8,10 @@ import secrets
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import threading
 import time
+import zipfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -22,6 +24,7 @@ from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel
 from .system_metrics import system_metrics
 try:
@@ -44,6 +47,7 @@ if not MEDIA_ROOT.is_absolute():
 if not DB_PATH.is_absolute():
     DB_PATH = PROJECT_ROOT / DB_PATH
 IMPORT_ROOT = MEDIA_ROOT.parent / "import"
+UPLOAD_SESSION_ROOT = DATA_ROOT / "upload-sessions"
 ARTWORK_ROOT = MEDIA_ROOT.parent / "artwork"
 API_TOKEN = os.getenv("API_TOKEN", "orbit-local-dev-token")
 def normalize_omdb_key(value: str) -> str:
@@ -63,15 +67,18 @@ ACOUSTID_APP_KEY = os.getenv("ACOUSTID_APP_KEY", "").strip()
 ITUNES_COUNTRY = os.getenv("ITUNES_COUNTRY", "IN").strip().upper()
 METADATA_USER_AGENT = os.getenv("METADATA_USER_AGENT", "OrbitNAS/0.1 (https://github.com/anudeepkumar9347/nas)")
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(20 * 1024 * 1024 * 1024)))
+MAX_UPLOAD_CHUNK_BYTES = 16 * 1024 * 1024
 RATE_WINDOW_SECONDS = 60
 RATE_LIMIT = 120
 REQUESTS: dict[str, list[float]] = {}
+UPLOAD_SESSION_LOCK = threading.Lock()
 MUSICBRAINZ_LAST_REQUEST = 0.0
 MUSICBRAINZ_LOCK = threading.Lock()
 ITUNES_LOCK = threading.Lock()
 ITUNES_LAST_REQUEST = 0.0
 MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
 IMPORT_ROOT.mkdir(parents=True, exist_ok=True)
+UPLOAD_SESSION_ROOT.mkdir(parents=True, exist_ok=True)
 ARTWORK_ROOT.mkdir(parents=True, exist_ok=True)
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
@@ -80,8 +87,16 @@ origins = os.getenv("CORS_ORIGINS", "http://localhost:5173,http://localhost:8081
 app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["*"], allow_headers=["*"], allow_credentials=True)
 
 
+class ClosingConnection(sqlite3.Connection):
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 def connection() -> sqlite3.Connection:
-    db = sqlite3.connect(DB_PATH)
+    db = sqlite3.connect(DB_PATH, factory=ClosingConnection)
     db.row_factory = sqlite3.Row
     return db
 
@@ -106,7 +121,7 @@ def initialise() -> None:
         db.execute("CREATE TABLE IF NOT EXISTS favorites (media_id INTEGER PRIMARY KEY, created_at TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, subject TEXT NOT NULL, created_at TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS upload_sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL, total INTEGER NOT NULL, received INTEGER NOT NULL DEFAULT 0, path TEXT NOT NULL, created_at TEXT NOT NULL)")
-        for statement in ("ALTER TABLE media ADD COLUMN title TEXT", "ALTER TABLE media ADD COLUMN artist TEXT", "ALTER TABLE media ADD COLUMN album TEXT", "ALTER TABLE media ADD COLUMN lyrics TEXT", "ALTER TABLE media ADD COLUMN subtitle TEXT", "ALTER TABLE media ADD COLUMN artwork_path TEXT", "ALTER TABLE media ADD COLUMN dominant_color TEXT", "ALTER TABLE media ADD COLUMN checksum TEXT", "ALTER TABLE media ADD COLUMN folder_id INTEGER", "ALTER TABLE media ADD COLUMN media_type TEXT", "ALTER TABLE media ADD COLUMN duration REAL", "ALTER TABLE media ADD COLUMN language TEXT", "ALTER TABLE media ADD COLUMN genre TEXT", "ALTER TABLE media ADD COLUMN description TEXT", "ALTER TABLE media ADD COLUMN release_date TEXT", "ALTER TABLE media ADD COLUMN external_id TEXT", "ALTER TABLE media ADD COLUMN metadata_provider TEXT", "ALTER TABLE media ADD COLUMN metadata_checked_at TEXT"):
+        for statement in ("ALTER TABLE media ADD COLUMN title TEXT", "ALTER TABLE media ADD COLUMN artist TEXT", "ALTER TABLE media ADD COLUMN album TEXT", "ALTER TABLE media ADD COLUMN lyrics TEXT", "ALTER TABLE media ADD COLUMN subtitle TEXT", "ALTER TABLE media ADD COLUMN artwork_path TEXT", "ALTER TABLE media ADD COLUMN dominant_color TEXT", "ALTER TABLE media ADD COLUMN checksum TEXT", "ALTER TABLE media ADD COLUMN folder_id INTEGER", "ALTER TABLE media ADD COLUMN media_type TEXT", "ALTER TABLE media ADD COLUMN duration REAL", "ALTER TABLE media ADD COLUMN language TEXT", "ALTER TABLE media ADD COLUMN genre TEXT", "ALTER TABLE media ADD COLUMN description TEXT", "ALTER TABLE media ADD COLUMN release_date TEXT", "ALTER TABLE media ADD COLUMN external_id TEXT", "ALTER TABLE media ADD COLUMN metadata_provider TEXT", "ALTER TABLE media ADD COLUMN metadata_checked_at TEXT", "ALTER TABLE media ADD COLUMN deleted_at TEXT", "ALTER TABLE folders ADD COLUMN deleted_at TEXT", "ALTER TABLE upload_sessions ADD COLUMN folder_id INTEGER"):
             try:
                 db.execute(statement)
             except sqlite3.OperationalError:
@@ -174,6 +189,15 @@ class FolderInput(BaseModel):
 class FolderUpdate(BaseModel):
     name: str | None = None
     parent_id: int | None = None
+
+
+class DriveItemRef(BaseModel):
+    type: str
+    id: int
+
+
+class TrashItems(BaseModel):
+    items: list[DriveItemRef]
 
 
 class UserInput(BaseModel):
@@ -739,13 +763,13 @@ def login(user: UserInput) -> dict[str, str]:
 def library(kind: str | None = None, _: None = Depends(require_token)) -> list[dict[str, Any]]:
     with connection() as db:
         if kind == "show":
-            rows = db.execute("SELECT * FROM media WHERE kind = 'movie' AND media_type = 'show' ORDER BY created_at DESC").fetchall()
+            rows = db.execute("SELECT * FROM media WHERE deleted_at IS NULL AND kind = 'movie' AND media_type = 'show' ORDER BY created_at DESC").fetchall()
         elif kind == "movie":
-            rows = db.execute("SELECT * FROM media WHERE kind = 'movie' AND COALESCE(media_type, 'movie') != 'show' ORDER BY created_at DESC").fetchall()
+            rows = db.execute("SELECT * FROM media WHERE deleted_at IS NULL AND kind = 'movie' AND COALESCE(media_type, 'movie') != 'show' ORDER BY created_at DESC").fetchall()
         elif kind:
-            rows = db.execute("SELECT * FROM media WHERE kind = ? ORDER BY created_at DESC", (kind,)).fetchall()
+            rows = db.execute("SELECT * FROM media WHERE deleted_at IS NULL AND kind = ? ORDER BY created_at DESC", (kind,)).fetchall()
         else:
-            rows = db.execute("SELECT * FROM media ORDER BY created_at DESC").fetchall()
+            rows = db.execute("SELECT * FROM media WHERE deleted_at IS NULL ORDER BY created_at DESC").fetchall()
     return [dict(row) | {"stream_url": f"/api/media/{row['id']}", "artwork_url": f"/api/artwork/{row['id']}"} for row in rows]
 
 
@@ -753,7 +777,7 @@ def library(kind: str | None = None, _: None = Depends(require_token)) -> list[d
 def search(q: str, _: None = Depends(require_token)) -> list[dict[str, Any]]:
     pattern = f"%{q}%"
     with connection() as db:
-        rows = db.execute("SELECT * FROM media WHERE name LIKE ? OR title LIKE ? OR artist LIKE ? OR album LIKE ? OR language LIKE ? OR genre LIKE ? OR description LIKE ? ORDER BY created_at DESC", (pattern, pattern, pattern, pattern, pattern, pattern, pattern)).fetchall()
+        rows = db.execute("SELECT * FROM media WHERE deleted_at IS NULL AND (name LIKE ? OR title LIKE ? OR artist LIKE ? OR album LIKE ? OR language LIKE ? OR genre LIKE ? OR description LIKE ?) ORDER BY created_at DESC", (pattern, pattern, pattern, pattern, pattern, pattern, pattern)).fetchall()
     return [dict(row) for row in rows]
 
 
@@ -842,7 +866,50 @@ def scan(_: None = Depends(require_token)) -> dict[str, int]:
 @app.get("/api/folders")
 def folders(_: None = Depends(require_token)) -> list[dict[str, Any]]:
     with connection() as db:
-        return [dict(row) for row in db.execute("SELECT * FROM folders ORDER BY name").fetchall()]
+        return [dict(row) for row in db.execute("SELECT * FROM folders WHERE deleted_at IS NULL ORDER BY name").fetchall()]
+
+
+@app.get("/api/folders/{folder_id}/download")
+def download_folder(folder_id: int, _: None = Depends(require_token)) -> FileResponse:
+    with connection() as db:
+        folder = db.execute("SELECT * FROM folders WHERE id = ? AND deleted_at IS NULL", (folder_id,)).fetchone()
+        if not folder:
+            raise HTTPException(status_code=404, detail="Folder not found")
+        base_path = folder_path(db, folder_id)
+        folder_ids = [folder_id]
+        for parent_id in folder_ids:
+            folder_ids.extend(row["id"] for row in db.execute("SELECT id FROM folders WHERE parent_id = ? AND deleted_at IS NULL", (parent_id,)).fetchall())
+        placeholders = ",".join("?" for _ in folder_ids)
+        media_rows = db.execute(f"SELECT path FROM media WHERE deleted_at IS NULL AND folder_id IN ({placeholders})", folder_ids).fetchall()
+        child_folders = db.execute(f"SELECT id FROM folders WHERE deleted_at IS NULL AND id IN ({placeholders})", folder_ids).fetchall()
+        folder_paths = [folder_path(db, row["id"]) for row in child_folders]
+
+    cache_dir = DATA_ROOT / "download-cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = re.sub(r"[^A-Za-z0-9._ -]", "_", folder["name"]).strip() or "folder"
+    temporary = tempfile.NamedTemporaryFile(prefix="drive-", suffix=".zip", dir=cache_dir, delete=False)
+    archive_path = Path(temporary.name)
+    temporary.close()
+    media_root = MEDIA_ROOT.resolve()
+    with zipfile.ZipFile(archive_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(f"{safe_name}/", "")
+        for relative_folder in folder_paths:
+            archive.writestr(f"{safe_name}/{relative_folder.relative_to(base_path).as_posix().strip('/')}/", "")
+        for row in media_rows:
+            relative = Path(row["path"])
+            if relative.is_absolute() or ".." in relative.parts or relative.parts[:len(base_path.parts)] != base_path.parts:
+                continue
+            source = (MEDIA_ROOT / relative).resolve()
+            if media_root not in source.parents or not source.is_file():
+                continue
+            archive_name = Path(safe_name) / relative.relative_to(base_path)
+            archive.write(source, archive_name.as_posix())
+    return FileResponse(
+        archive_path,
+        media_type="application/zip",
+        filename=f"{safe_name}.zip",
+        background=BackgroundTask(archive_path.unlink, missing_ok=True),
+    )
 
 
 @app.post("/api/folders")
@@ -851,6 +918,8 @@ def create_folder(folder: FolderInput, _: None = Depends(require_token)) -> dict
     if not safe_name or safe_name in {".", ".."}:
         raise HTTPException(status_code=400, detail="Folder name is required")
     with connection() as db:
+        if folder.parent_id is not None and not db.execute("SELECT 1 FROM folders WHERE id = ? AND deleted_at IS NULL", (folder.parent_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Parent folder not found")
         parent_path = folder_path(db, folder.parent_id)
         if db.execute("SELECT 1 FROM folders WHERE parent_id IS ? AND name = ? LIMIT 1", (folder.parent_id, safe_name)).fetchone():
             raise HTTPException(status_code=409, detail="A folder with that name already exists")
@@ -868,13 +937,15 @@ def update_folder(folder_id: int, update: FolderUpdate, _: None = Depends(requir
     if not changes:
         raise HTTPException(status_code=400, detail="No changes supplied")
     with connection() as db:
-        folder = db.execute("SELECT * FROM folders WHERE id = ?", (folder_id,)).fetchone()
+        folder = db.execute("SELECT * FROM folders WHERE id = ? AND deleted_at IS NULL", (folder_id,)).fetchone()
         if not folder:
             raise HTTPException(status_code=404, detail="Folder not found")
         safe_name = Path(str(changes.get("name", folder["name"])).strip().replace("\\", "/")).name
         if not safe_name or safe_name in {".", ".."}:
             raise HTTPException(status_code=400, detail="Folder name is required")
         new_parent = changes.get("parent_id", folder["parent_id"])
+        if new_parent is not None and not db.execute("SELECT 1 FROM folders WHERE id = ? AND deleted_at IS NULL", (new_parent,)).fetchone():
+            raise HTTPException(status_code=404, detail="Destination folder not found")
         old_path = folder_path(db, folder_id)
         new_parent_path = folder_path(db, new_parent)
         if old_path == new_parent_path or old_path in new_parent_path.parents:
@@ -912,22 +983,165 @@ def update_folder(folder_id: int, update: FolderUpdate, _: None = Depends(requir
 @app.delete("/api/folders/{folder_id}")
 def delete_folder(folder_id: int, _: None = Depends(require_token)) -> dict[str, int]:
     with connection() as db:
-        folder = db.execute("SELECT * FROM folders WHERE id = ?", (folder_id,)).fetchone()
+        folder = db.execute("SELECT * FROM folders WHERE id = ? AND deleted_at IS NULL", (folder_id,)).fetchone()
         if not folder:
             raise HTTPException(status_code=404, detail="Folder not found")
-        relative_path = folder_path(db, folder_id)
-        if db.execute("SELECT 1 FROM folders WHERE parent_id = ? LIMIT 1", (folder_id,)).fetchone() or db.execute("SELECT 1 FROM media WHERE folder_id = ? LIMIT 1", (folder_id,)).fetchone():
-            raise HTTPException(status_code=409, detail="Folder must be empty before it can be deleted")
-        directories = [IMPORT_ROOT / relative_path, MEDIA_ROOT / relative_path]
-        if any(path.exists() and any(path.iterdir()) for path in directories):
-            raise HTTPException(status_code=409, detail="Folder contains files that are not indexed yet")
-        db.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
+        descendants = [folder_id]
+        for parent_id in descendants:
+            descendants.extend(row["id"] for row in db.execute("SELECT id FROM folders WHERE parent_id = ? AND deleted_at IS NULL", (parent_id,)).fetchall())
+        deleted_at = datetime.now(timezone.utc).isoformat()
+        placeholders = ",".join("?" for _ in descendants)
+        db.execute(f"UPDATE folders SET deleted_at = ? WHERE id IN ({placeholders})", (deleted_at, *descendants))
+        db.execute(f"UPDATE media SET deleted_at = ? WHERE folder_id IN ({placeholders}) AND deleted_at IS NULL", (deleted_at, *descendants))
         db.commit()
-    for path in directories:
-        if path.exists():
-            path.rmdir()
-    audit("folder.delete", folder["name"])
+    audit("folder.trash", folder["name"])
     return {"deleted": folder_id}
+
+
+@app.get("/api/trash")
+def list_trash(_: None = Depends(require_token)) -> list[dict[str, Any]]:
+    with connection() as db:
+        deleted_folders = db.execute(
+            """SELECT f.* FROM folders f
+            LEFT JOIN folders p ON p.id = f.parent_id
+            WHERE f.deleted_at IS NOT NULL AND (f.parent_id IS NULL OR p.deleted_at IS NULL)
+            ORDER BY f.deleted_at DESC"""
+        ).fetchall()
+        deleted_files = db.execute(
+            """SELECT m.* FROM media m
+            LEFT JOIN folders f ON f.id = m.folder_id
+            WHERE m.deleted_at IS NOT NULL AND (m.folder_id IS NULL OR f.deleted_at IS NULL)
+            ORDER BY m.deleted_at DESC"""
+        ).fetchall()
+    return [
+        *[dict(row) | {"type": "folder"} for row in deleted_folders],
+        *[dict(row) | {"type": "file"} for row in deleted_files],
+    ]
+
+
+def _trash_folder_tree(db: sqlite3.Connection, folder_id: int) -> list[int]:
+    folder_ids = [folder_id]
+    for parent_id in folder_ids:
+        folder_ids.extend(
+            row["id"] for row in db.execute(
+                "SELECT id FROM folders WHERE parent_id = ?", (parent_id,)
+            ).fetchall()
+        )
+    return folder_ids
+
+
+@app.post("/api/trash/restore")
+def restore_trash(items: TrashItems, _: None = Depends(require_token)) -> dict[str, int]:
+    restored = 0
+    audit_events: list[tuple[str, str]] = []
+    with connection() as db:
+        for item in items.items:
+            restored_item = False
+            if item.type == "folder":
+                row = db.execute("SELECT name FROM folders WHERE id = ? AND deleted_at IS NOT NULL", (item.id,)).fetchone()
+                if not row:
+                    continue
+                folder_ids = _trash_folder_tree(db, item.id)
+                placeholders = ",".join("?" for _ in folder_ids)
+                db.execute(f"UPDATE folders SET deleted_at = NULL WHERE id IN ({placeholders})", folder_ids)
+                db.execute(f"UPDATE media SET deleted_at = NULL WHERE folder_id IN ({placeholders})", folder_ids)
+                audit_events.append(("folder.restore", row["name"]))
+                restored_item = True
+            elif item.type == "file":
+                row = db.execute("SELECT name FROM media WHERE id = ? AND deleted_at IS NOT NULL", (item.id,)).fetchone()
+                if row:
+                    db.execute("UPDATE media SET deleted_at = NULL WHERE id = ?", (item.id,))
+                    audit_events.append(("media.restore", row["name"]))
+                    restored_item = True
+            else:
+                raise HTTPException(status_code=400, detail="Trash item type must be file or folder")
+            if restored_item:
+                restored += 1
+        db.commit()
+    for action, subject in audit_events:
+        audit(action, subject)
+    return {"restored": restored}
+
+
+def _permanently_remove_media(db: sqlite3.Connection, rows: list[sqlite3.Row]) -> int:
+    removed = 0
+    for row in rows:
+        relative = Path(row["path"])
+        if not relative.is_absolute() and ".." not in relative.parts:
+            path = (MEDIA_ROOT / relative).resolve()
+            if MEDIA_ROOT.resolve() in path.parents and path.is_file():
+                path.unlink()
+        db.execute("DELETE FROM playlist_items WHERE media_id = ?", (row["id"],))
+        db.execute("DELETE FROM favorites WHERE media_id = ?", (row["id"],))
+        db.execute("DELETE FROM progress WHERE media_id = ?", (row["id"],))
+        db.execute("DELETE FROM media WHERE id = ?", (row["id"],))
+        removed += 1
+    return removed
+
+
+def _remove_folder_storage(folder_path_value: Path) -> None:
+    for root in (MEDIA_ROOT.resolve(), IMPORT_ROOT.resolve()):
+        target = (root / folder_path_value).resolve()
+        if root in target.parents and target.is_dir():
+            shutil.rmtree(target)
+
+
+@app.post("/api/trash/permanent")
+def permanently_delete_trash(items: TrashItems, _: None = Depends(require_token)) -> dict[str, int]:
+    removed_files = 0
+    removed_folders = 0
+    audit_events: list[tuple[str, str]] = []
+    with connection() as db:
+        for item in items.items:
+            if item.type == "file":
+                rows = db.execute("SELECT * FROM media WHERE id = ? AND deleted_at IS NOT NULL", (item.id,)).fetchall()
+                removed_files += _permanently_remove_media(db, rows)
+                if rows:
+                    audit_events.append(("media.purge", rows[0]["name"]))
+            elif item.type == "folder":
+                row = db.execute("SELECT name FROM folders WHERE id = ? AND deleted_at IS NOT NULL", (item.id,)).fetchone()
+                if not row:
+                    continue
+                relative_path = folder_path(db, item.id)
+                folder_ids = _trash_folder_tree(db, item.id)
+                placeholders = ",".join("?" for _ in folder_ids)
+                media_rows = db.execute(f"SELECT * FROM media WHERE folder_id IN ({placeholders})", folder_ids).fetchall()
+                removed_files += _permanently_remove_media(db, media_rows)
+                db.execute(f"DELETE FROM folders WHERE id IN ({placeholders})", folder_ids)
+                _remove_folder_storage(relative_path)
+                audit_events.append(("folder.purge", row["name"]))
+                removed_folders += 1
+            else:
+                raise HTTPException(status_code=400, detail="Trash item type must be file or folder")
+        db.commit()
+    for action, subject in audit_events:
+        audit(action, subject)
+    return {"files": removed_files, "folders": removed_folders}
+
+
+@app.delete("/api/trash")
+def empty_trash(_: None = Depends(require_token)) -> dict[str, int]:
+    audit_events: list[tuple[str, str]] = []
+    with connection() as db:
+        folders = db.execute("SELECT id, name FROM folders WHERE deleted_at IS NOT NULL AND (parent_id IS NULL OR parent_id NOT IN (SELECT id FROM folders WHERE deleted_at IS NOT NULL))").fetchall()
+        files = db.execute("SELECT * FROM media WHERE deleted_at IS NOT NULL AND (folder_id IS NULL OR folder_id NOT IN (SELECT id FROM folders WHERE deleted_at IS NOT NULL))").fetchall()
+        removed_files = _permanently_remove_media(db, files)
+        removed_folders = 0
+        for folder in folders:
+            relative_path = folder_path(db, folder["id"])
+            folder_ids = _trash_folder_tree(db, folder["id"])
+            placeholders = ",".join("?" for _ in folder_ids)
+            media_rows = db.execute(f"SELECT * FROM media WHERE folder_id IN ({placeholders})", folder_ids).fetchall()
+            removed_files += _permanently_remove_media(db, media_rows)
+            db.execute(f"DELETE FROM folders WHERE id IN ({placeholders})", folder_ids)
+            _remove_folder_storage(relative_path)
+            removed_folders += 1
+            audit_events.append(("folder.purge", folder["name"]))
+        db.commit()
+    for action, subject in audit_events:
+        audit(action, subject)
+    audit("trash.empty", str(removed_files + removed_folders))
+    return {"files": removed_files, "folders": removed_folders}
 
 
 @app.get("/api/playlists")
@@ -1021,7 +1235,7 @@ def unfavorite(media_id: int, _: None = Depends(require_token)) -> dict[str, int
 @app.get("/api/favorites")
 def favorites(_: None = Depends(require_token)) -> list[dict[str, Any]]:
     with connection() as db:
-        return [dict(row) for row in db.execute("SELECT m.* FROM media m JOIN favorites f ON f.media_id = m.id ORDER BY f.created_at DESC").fetchall()]
+        return [dict(row) for row in db.execute("SELECT m.* FROM media m JOIN favorites f ON f.media_id = m.id WHERE m.deleted_at IS NULL ORDER BY f.created_at DESC").fetchall()]
 
 
 @app.post("/api/upload")
@@ -1048,6 +1262,8 @@ def upload(
     if not safe_name or safe_name in {".", ".."}:
         raise HTTPException(status_code=400, detail="File name is required")
     with connection() as db:
+        if folder_id is not None and not db.execute("SELECT 1 FROM folders WHERE id = ? AND deleted_at IS NULL", (folder_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Destination folder not found")
         relative_path = folder_path(db, folder_id) / safe_name
         destination = IMPORT_ROOT / relative_path
     indexed_destination = MEDIA_ROOT / relative_path
@@ -1102,37 +1318,130 @@ def upload(
 
 
 @app.post("/api/uploads")
-def create_upload(name: str, total: int, _: None = Depends(require_token)) -> dict[str, Any]:
+def create_upload(
+    name: str,
+    total: int = Query(..., gt=0),
+    folder_id: int | None = Query(default=None),
+    _: None = Depends(require_token),
+) -> dict[str, Any]:
+    safe_name = Path(name.replace("\\", "/")).name
+    if not safe_name or safe_name in {".", ".."}:
+        raise HTTPException(status_code=400, detail="File name is required")
+    if total > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Upload exceeds storage limit")
     upload_id = secrets.token_urlsafe(16)
-    path = IMPORT_ROOT / f"{upload_id}-{Path(name).name}"
+    UPLOAD_SESSION_ROOT.mkdir(parents=True, exist_ok=True)
+    path = UPLOAD_SESSION_ROOT / upload_id
     with connection() as db:
-        db.execute("INSERT INTO upload_sessions(id, name, total, path, created_at) VALUES(?, ?, ?, ?, ?)", (upload_id, Path(name).name, total, str(path), datetime.now(timezone.utc).isoformat()))
+        if folder_id is not None and not db.execute("SELECT 1 FROM folders WHERE id = ? AND deleted_at IS NULL", (folder_id,)).fetchone():
+            raise HTTPException(status_code=404, detail="Folder not found")
+        relative = folder_path(db, folder_id) / safe_name
+        if (IMPORT_ROOT / relative).exists() or (MEDIA_ROOT / relative).exists() or db.execute("SELECT 1 FROM media WHERE path = ?", (relative.as_posix(),)).fetchone():
+            raise HTTPException(status_code=409, detail="A file with that name already exists in the destination")
+        db.execute("INSERT INTO upload_sessions(id, name, total, path, created_at, folder_id) VALUES(?, ?, ?, ?, ?, ?)", (upload_id, safe_name, total, str(path), datetime.now(timezone.utc).isoformat(), folder_id))
         db.commit()
+    path.touch()
     return {"id": upload_id, "received": 0, "total": total}
 
 
 @app.patch("/api/uploads/{upload_id}")
-def append_upload(upload_id: str, chunk: UploadFile = File(...), _: None = Depends(require_token)) -> dict[str, Any]:
+def append_upload(
+    upload_id: str,
+    offset: int = Query(..., ge=0),
+    chunk: UploadFile = File(...),
+    _: None = Depends(require_token),
+) -> dict[str, Any]:
+    with UPLOAD_SESSION_LOCK:
+        with connection() as db:
+            session = db.execute("SELECT * FROM upload_sessions WHERE id = ?", (upload_id,)).fetchone()
+        if not session:
+            raise HTTPException(status_code=404, detail="Upload session not found")
+        if offset != session["received"]:
+            raise HTTPException(status_code=409, detail=f"Upload offset mismatch; expected {session['received']}")
+        path = Path(session["path"])
+        actual_size = path.stat().st_size
+        if actual_size < session["received"]:
+            raise HTTPException(status_code=409, detail="Upload session data is inconsistent")
+        if actual_size > session["received"]:
+            with path.open("r+b") as output:
+                output.truncate(session["received"])
+        received = session["received"]
+        data = chunk.file.read(min(session["total"] - received + 1, MAX_UPLOAD_CHUNK_BYTES + 1))
+        if not data:
+            raise HTTPException(status_code=400, detail="Upload chunk is empty")
+        if len(data) > MAX_UPLOAD_CHUNK_BYTES:
+            raise HTTPException(status_code=413, detail="Upload chunk exceeds the chunk size limit")
+        if received + len(data) > session["total"] or received + len(data) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail="Chunk exceeds the declared upload size")
+        received += len(data)
+        with path.open("ab") as output:
+            output.write(data)
+        with connection() as db:
+            cursor = db.execute("UPDATE upload_sessions SET received = ? WHERE id = ? AND received = ?", (received, upload_id, offset))
+            if cursor.rowcount != 1:
+                raise HTTPException(status_code=409, detail="Upload session changed while appending the chunk")
+            db.commit()
+        return {"id": upload_id, "received": received, "total": session["total"], "complete": received >= session["total"]}
+
+
+@app.get("/api/uploads/{upload_id}")
+def upload_status(upload_id: str, _: None = Depends(require_token)) -> dict[str, Any]:
     with connection() as db:
-        session = db.execute("SELECT * FROM upload_sessions WHERE id = ?", (upload_id,)).fetchone()
+        session = db.execute("SELECT id, name, total, received FROM upload_sessions WHERE id = ?", (upload_id,)).fetchone()
     if not session:
         raise HTTPException(status_code=404, detail="Upload session not found")
-    with Path(session["path"]).open("ab") as output:
-        shutil.copyfileobj(chunk.file, output)
-    received = Path(session["path"]).stat().st_size
-    if received > MAX_UPLOAD_BYTES:
-        Path(session["path"]).unlink(missing_ok=True)
-        raise HTTPException(status_code=413, detail="Upload exceeds storage limit")
-    with connection() as db:
-        db.execute("UPDATE upload_sessions SET received = ? WHERE id = ?", (received, upload_id))
-        db.commit()
-    return {"id": upload_id, "received": received, "total": session["total"], "complete": received >= session["total"]}
+    return dict(session)
+
+
+@app.post("/api/uploads/{upload_id}/complete")
+def complete_upload(upload_id: str, _: None = Depends(require_token)) -> dict[str, str]:
+    with UPLOAD_SESSION_LOCK:
+        with connection() as db:
+            session = db.execute("SELECT * FROM upload_sessions WHERE id = ?", (upload_id,)).fetchone()
+            if not session:
+                raise HTTPException(status_code=404, detail="Upload session not found")
+            source = Path(session["path"])
+            if session["received"] != session["total"] or not source.is_file() or source.stat().st_size != session["total"]:
+                raise HTTPException(status_code=409, detail="Upload is incomplete")
+            name = Path(session["name"].replace("\\", "/")).name
+            if not name or name in {".", ".."}:
+                raise HTTPException(status_code=400, detail="File name is required")
+            if session["folder_id"] is not None and not db.execute("SELECT 1 FROM folders WHERE id = ? AND deleted_at IS NULL", (session["folder_id"],)).fetchone():
+                raise HTTPException(status_code=404, detail="Destination folder not found")
+            relative = folder_path(db, session["folder_id"]) / name
+            destination = IMPORT_ROOT / relative
+            indexed_destination = MEDIA_ROOT / relative
+            if destination.exists() or indexed_destination.exists() or db.execute("SELECT 1 FROM media WHERE path = ?", (relative.as_posix(),)).fetchone():
+                raise HTTPException(status_code=409, detail="A file with that name already exists in the destination")
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            source.replace(destination)
+            db.execute("DELETE FROM upload_sessions WHERE id = ?", (upload_id,))
+            db.commit()
+    scan_library()
+    audit("upload.create", name)
+    return {"status": "indexed", "name": name}
+
+
+@app.delete("/api/uploads/{upload_id}")
+def cancel_upload(upload_id: str, _: None = Depends(require_token)) -> dict[str, str]:
+    with UPLOAD_SESSION_LOCK:
+        with connection() as db:
+            session = db.execute("SELECT path FROM upload_sessions WHERE id = ?", (upload_id,)).fetchone()
+            if not session:
+                return {"status": "cancelled"}
+            path = Path(session["path"]).resolve()
+            upload_root = UPLOAD_SESSION_ROOT.resolve()
+            if upload_root in path.parents and path.is_file():
+                path.unlink()
+            db.execute("DELETE FROM upload_sessions WHERE id = ?", (upload_id,))
+            db.commit()
+    return {"status": "cancelled"}
 
 
 @app.get("/api/media/{media_id}")
 def stream(media_id: int, _: None = Depends(require_token)) -> FileResponse:
     with connection() as db:
-        row = db.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+        row = db.execute("SELECT * FROM media WHERE id = ? AND deleted_at IS NULL", (media_id,)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Media not found")
     path = (MEDIA_ROOT / row["path"]).resolve()
@@ -1147,7 +1456,7 @@ def update_media(media_id: int, update: MediaUpdate, _: None = Depends(require_t
     if not changes:
         raise HTTPException(status_code=400, detail="No changes supplied")
     with connection() as db:
-        row = db.execute("SELECT * FROM media WHERE id = ?", (media_id,)).fetchone()
+        row = db.execute("SELECT * FROM media WHERE id = ? AND deleted_at IS NULL", (media_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Media not found")
         if "media_type" in changes and (row["kind"] != "movie" or changes["media_type"] not in {"movie", "show"}):
@@ -1157,6 +1466,8 @@ def update_media(media_id: int, update: MediaUpdate, _: None = Depends(require_t
             if not safe_name or safe_name in {".", ".."}:
                 raise HTTPException(status_code=400, detail="File name is required")
             folder_id = changes.get("folder_id", row["folder_id"])
+            if folder_id is not None and not db.execute("SELECT 1 FROM folders WHERE id = ? AND deleted_at IS NULL", (folder_id,)).fetchone():
+                raise HTTPException(status_code=404, detail="Destination folder not found")
             relative_folder = folder_path(db, folder_id) if folder_id is not None else Path()
             source = (MEDIA_ROOT / row["path"]).resolve()
             target_directory = (MEDIA_ROOT / relative_folder).resolve()
@@ -1185,18 +1496,12 @@ def update_media(media_id: int, update: MediaUpdate, _: None = Depends(require_t
 @app.delete("/api/media/{media_id}")
 def delete_media(media_id: int, _: None = Depends(require_token)) -> dict[str, int]:
     with connection() as db:
-        row = db.execute("SELECT path FROM media WHERE id = ?", (media_id,)).fetchone()
+        row = db.execute("SELECT name FROM media WHERE id = ? AND deleted_at IS NULL", (media_id,)).fetchone()
         if not row:
             raise HTTPException(status_code=404, detail="Media not found")
-        path = (MEDIA_ROOT / row["path"]).resolve()
-        if MEDIA_ROOT.resolve() in path.parents and path.is_file():
-            path.unlink()
-        db.execute("DELETE FROM media WHERE id = ?", (media_id,))
-        db.execute("DELETE FROM playlist_items WHERE media_id = ?", (media_id,))
-        db.execute("DELETE FROM favorites WHERE media_id = ?", (media_id,))
-        db.execute("DELETE FROM progress WHERE media_id = ?", (media_id,))
+        db.execute("UPDATE media SET deleted_at = ? WHERE id = ?", (datetime.now(timezone.utc).isoformat(), media_id))
         db.commit()
-    audit("media.delete", row["path"])
+    audit("media.trash", row["name"])
     return {"deleted": media_id}
 
 
@@ -1205,6 +1510,13 @@ def get_progress(media_id: int, _: None = Depends(require_token)) -> dict[str, f
     with connection() as db:
         row = db.execute("SELECT position FROM progress WHERE media_id = ?", (media_id,)).fetchone()
     return {"position": row["position"] if row else 0}
+
+
+@app.get("/api/progress")
+def get_all_progress(_: None = Depends(require_token)) -> list[dict[str, int | float]]:
+    with connection() as db:
+        rows = db.execute("SELECT media_id, position FROM progress ORDER BY media_id").fetchall()
+    return [dict(row) for row in rows]
 
 
 @app.put("/api/progress/{media_id}")
@@ -1218,7 +1530,7 @@ def save_progress(media_id: int, progress: ProgressUpdate, _: None = Depends(req
 @app.get("/api/stats")
 def stats(_: None = Depends(require_token)) -> dict[str, int]:
     with connection() as db:
-        row = db.execute("SELECT COUNT(*) AS items, COALESCE(SUM(size), 0) AS bytes FROM media").fetchone()
+        row = db.execute("SELECT COUNT(*) AS items, COALESCE(SUM(size), 0) AS bytes FROM media WHERE deleted_at IS NULL").fetchone()
     usage = shutil.disk_usage(MEDIA_ROOT)
     return {"items": row["items"], "bytes": row["bytes"], "free_bytes": usage.free, "total_bytes": usage.total}
 

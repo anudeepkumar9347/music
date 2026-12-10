@@ -1,6 +1,6 @@
 # Mobile Drive
 
-An Expo client for the NAS library. It browses files and folders indexed by the shared Python API, uploads files to the NAS, and syncs favorites, renames, and deletions through that API. It does not browse the phone's local filesystem as a drive.
+An Expo client for the NAS library. It browses nested folders with file-type thumbnails, global search, type/size/date filters, multi-select actions, recoverable Trash, and ZIP folder downloads. Uploads use resumable chunks and a queue with progress, retry, and cancellation. The native document picker selects device files for upload to the current NAS folder; the app does not expose a general filesystem browser.
 
 ## Run
 
@@ -9,6 +9,6 @@ npm install
 npx expo start
 ```
 
-The project-root `.env` contains `EXPO_PUBLIC_API_URL`, matching the setup used by Mobile Music and Mobile Movies. Copy `.env.example` to `.env` if needed, then set the URL to the NAS laptop's reachable address (not `localhost`) when running on a phone. If the server's `API_TOKEN` differs from its development default, set `EXPO_PUBLIC_API_TOKEN` in `.env` to match. The client uses the NAS API routes `/api/library`, `/api/folders`, `/api/favorites`, `/api/stats`, `/api/search`, `/api/upload`, and `/api/media`.
+The project-root `.env` contains `EXPO_PUBLIC_API_URL`, matching the setup used by Mobile Music and Mobile Movies. Copy `.env.example` to `.env` if needed, then set the URL to the NAS laptop's reachable address (not `localhost`) when running on a phone. If the server's `API_TOKEN` differs from its development default, set `EXPO_PUBLIC_API_TOKEN` in `.env` to match. The client uses the NAS API routes `/api/library`, `/api/folders`, `/api/folders/{id}/download`, `/api/favorites`, `/api/stats`, `/api/search`, `/api/uploads`, `/api/trash`, and `/api/media`.
 
-On iOS and Android, the system document picker selects upload files. Uploaded files are sent to the current NAS folder and become available after the server indexes them.
+On iOS and Android, the system document picker selects multiple upload files. Files are sent to the current NAS folder and become available after the server indexes them. The queue and acknowledged chunk offsets are saved locally so a failed transfer can be resumed after reopening the app, while the original local file remains available.

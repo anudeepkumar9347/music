@@ -1,0 +1,67 @@
+OrbitNAS target design: full description
+A design description for the redesigned OrbitNAS web app, covering the visual system, layout shell, all seven screens, proposed behavior, accessibility and what is still to be designed.
+1. Design intent
+OrbitNAS is a private media and file server used daily, often from a phone, and glanced at from across a room. The design follows four rules:
+• Content leads. Posters and album covers carry the screen, and the interface stays quiet around them.
+• One accent. Amber marks the single primary action, progress and the active selection, and nothing else.
+• Nothing blocks you. Detail panels replace edit modals, uploads run in a tray, and the player persists across pages.
+• Readable at a distance. Body text is 13–14px, secondary labels are never below 12px, and text contrast is 4.5:1 or better.
+2. Visual system
+Color (dark theme)
+Role
+Value
+Canvas
+#0e1012
+Sidebar and side panels
+#121518
+Cards and panels
+#16191c
+Active or hover surface
+#1d2226
+Dividers / borders
+#23272b / #2a3035
+Text / muted text
+#e8eaec / #9aa1a8
+Accent (amber) / text on accent
+#e8a85c / #000000
+Data colors
+blue #6ca9dc, green #6ba88d
+Danger
+#e57d6f
+Data colors appear only in charts. The light theme would reuse the same tokens with a second set of values.
+Type
+Inter, weights 400–700. Page titles are 26px, section headings 16px, body 14px, secondary text 13px, and the smallest label is 12px.
+Shape and spacing
+Radii of 8px (rows), 10px (buttons, inputs), 12–14px (cards, dialogs) and full pills for filter chips. Padding is 24px top and 28px sides on pages, with 14px grid gaps.
+3. Layout shell
+• Sidebar, 208px: the logo, then Home, Drive, Music, Movies and System. The active item has a lighter surface and semibold text. A connection status line sits at the bottom, replacing the three separate settings and theme links.
+• Page header: title on the left, a search field (/ or ⌘K) and one primary button on the right.
+• Right panel (optional): a 300px detail panel on Movies, a 280px queue on Music.
+• Bottom player, 88px: present on Music and intended for every page once something is playing.
+4. Screens
+4.1 Home
+Greeting, a single storage bar (3.1 TB of 5 TB), three count tiles for Drive, Music and Movies, "Continue watching" cards with progress bars, recent activity, and the Scan library and Back up database actions.
+4.2 Drive
+Breadcrumbs above the title, with New folder, List/Grid and Upload files. Rows have a checkbox, a name with a folder or file marker, modified date and size. Selecting items shows an amber-tinted bar with Move, Download, Delete and Clear. A dashed footer explains that files can be dropped to upload or dragged onto a folder to move.
+4.3 Movies
+Filter chips for All, Movies, TV shows, Language and Genre. A "Continue watching" row of landscape cards sits above a 5-column grid of 2:3 posters. The selected poster gets an amber outline, and the right panel shows the poster, title, year, genre, language and runtime, Play and Edit buttons, the synopsis, and the catalog match with file name and size.
+4.4 Music
+Square album covers in a 5-column grid, a track list with the playing row highlighted in amber, and an "Up next" queue on the right. The persistent bottom player has cover, title, artist, previous, play and next, a progress bar and time. A floating tray shows upload progress ("Uploading 2 of 5, 68%").
+4.5 System
+A 1h/3h/6h/24h range switch and a Panels button. A status strip shows host online, CPU, RAM, temperature and uptime. Panels cover CPU and memory lines, a storage-by-type donut (Movies, Music, Drive, Free), network throughput, and a host note about the SMART data that isn't available yet.
+4.6 Upload review dialog
+A centered dialog titled "Review movie uploads · 4 videos". Each row has a checkbox, matched title and details, a match status ("Match from OMDb", or "No confident match, filename used as title"), size, and a remove button. The footer shows "3 selected to upload", Cancel, and "Upload 3 selected".
+4.7 Video player
+A full-bleed picture, a top bar with Back, title and metadata, and a bottom bar with the scrubber, play/pause, ±10s skip, elapsed and total time, subtitles, speed and fullscreen.
+5. Proposed behavior
+Not all of this is visible in the static mockup.
+• Selecting a poster, album or file opens it in the right panel. Double-click or Enter plays or opens it.
+• Music keeps playing when you navigate, and the bottom player expands into a full now-playing view.
+• Uploads continue in the tray, and files that need review get a "needs review" badge instead of a blocking dialog.
+• Delete moves items to a trash with an undo toast. Typed confirmation is reserved for emptying the trash.
+• Drag-and-drop highlights the target folder with an amber outline.
+• States to design for each screen: empty (with a clear next action), loading skeletons that match the final layout, and an error banner with a Retry.
+6. Accessibility and responsiveness
+• Every control is a real button, link or input with a visible focus ring, and icon-only buttons need labels.
+• Colors that must be told apart also differ in lightness, not only hue.
+• On a phone the sidebar becomes a bottom tab bar, the right panel becomes a bottom sheet, and grids drop to 2–3 columns. The mini-player docks above the tab bar.

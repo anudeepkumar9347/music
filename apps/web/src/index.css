@@ -1,0 +1,118 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'SF Pro Display', sans-serif;
+    --font-sans: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif;
+    --font-code: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    --canvas: #FAFAFA;
+    --rail: #F1F1F3;
+    --sidebar: #F4F4F6;
+    --surface: #FFFFFF;
+    --surface-subtle: #F3F3F5;
+    --border-hairline: #E4E4E7;
+    --ink-primary: #09090B;
+    --ink-secondary: #3F3F46;
+    --ink-muted: #71717A;
+
+    --accent-primary: #18181B;
+    --accent-primary-strong: #09090B;
+    --accent-drive: #007AFF;
+    --accent-music: #E11D48;
+  }
+
+  .dark {
+    --canvas: #000000;
+    --rail: #050506;
+    --sidebar: #08080A;
+    --surface: #0D0D10;
+    --surface-subtle: #141418;
+    --border-hairline: #202026;
+    --ink-primary: #F4F4F5;
+    --ink-secondary: #A1A1AA;
+    --ink-muted: #71717A;
+
+    --accent-primary: #F4F4F5;
+    --accent-primary-strong: #FFFFFF;
+    --accent-drive: #0A84FF;
+    --accent-music: #FB3758;
+  }
+
+  html {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: var(--canvas);
+    color: var(--ink-primary);
+    overflow: hidden;
+    letter-spacing: -0.008em;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  .dark body {
+    letter-spacing: -0.002em;
+  }
+
+  h1, h2, h3, h4, .font-display {
+    font-family: var(--font-display);
+    letter-spacing: -0.018em;
+  }
+
+  /* Seamless Apple-style tabular numerals using the same slim UI typeface */
+  .font-mono-tabular {
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+  }
+
+  /* Monospace reserved strictly for raw code editors & file source blocks */
+  .font-code {
+    font-family: var(--font-code);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Precision minimal scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(113, 113, 122, 0.24);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(113, 113, 122, 0.44);
+}
+
+.dark ::-webkit-scrollbar-thumb {
+  background: rgba(161, 161, 170, 0.18);
+}
+
+.dark ::-webkit-scrollbar-thumb:hover {
+  background: rgba(161, 161, 170, 0.34);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

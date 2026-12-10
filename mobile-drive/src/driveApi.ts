@@ -31,6 +31,12 @@ export type DriveStats = {
   total_bytes: number;
 };
 
+export type DriveTrashItem =
+  | (DriveMedia & { type: 'file'; deleted_at: string })
+  | (DriveFolder & { type: 'folder'; deleted_at: string });
+
+export type DriveItemRef = { type: 'file' | 'folder'; id: number };
+
 const API_URL = process.env.EXPO_PUBLIC_API_URL?.trim().replace(/\/+$/, '') || 'http://127.0.0.1:8000';
 const API_TOKEN = process.env.EXPO_PUBLIC_API_TOKEN?.trim() || 'orbit-local-dev-token';
 
@@ -56,6 +62,7 @@ export class DriveApi {
 
   library() { return this.request<DriveMedia[]>('/api/library?kind=file'); }
   folders() { return this.request<DriveFolder[]>('/api/folders'); }
+  trash() { return this.request<DriveTrashItem[]>('/api/trash'); }
   async favorites() { return (await this.request<DriveMedia[]>('/api/favorites')).filter((item) => item.kind === 'file'); }
   stats() { return this.request<DriveStats>('/api/stats'); }
   async search(query: string) { return (await this.request<DriveMedia[]>(`/api/search?q=${encodeURIComponent(query)}`)).filter((item) => item.kind === 'file'); }
@@ -94,6 +101,28 @@ export class DriveApi {
     return this.request(path, { method: 'DELETE' });
   }
 
+  restore(items: DriveItemRef[]) {
+    return this.request<{ restored: number }>('/api/trash/restore', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items }),
+    });
+  }
+
+  permanentlyDelete(items: DriveItemRef[]) {
+    return this.request<{ files: number; folders: number }>('/api/trash/permanent', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ items }),
+    });
+  }
+
+  emptyTrash() { return this.request<{ files: number; folders: number }>('/api/trash', { method: 'DELETE' }); }
+
+  downloadFolderUrl(folderId: number) {
+    return `${API_URL}/api/folders/${folderId}/download?token=${encodeURIComponent(API_TOKEN)}`;
+  }
+
   setFavorite(item: DriveMedia, favorite: boolean) {
     return this.request(`/api/favorites/${item.id}`, { method: favorite ? 'POST' : 'DELETE' });
   }
@@ -101,6 +130,33 @@ export class DriveApi {
   upload(form: FormData, folderId: number | null) {
     const query = folderId == null ? '' : `?folder_id=${folderId}`;
     return this.request<{ status: string; name: string }>(`/api/upload${query}`, { method: 'POST', body: form });
+  }
+
+  createUploadSession(name: string, total: number, folderId: number | null) {
+    const params = new URLSearchParams({ name, total: String(total) });
+    if (folderId != null) params.set('folder_id', String(folderId));
+    return this.request<{ id: string; received: number; total: number }>(`/api/uploads?${params}`, { method: 'POST' });
+  }
+
+  uploadStatus(uploadId: string) {
+    return this.request<{ id: string; name: string; total: number; received: number }>(`/api/uploads/${encodeURIComponent(uploadId)}`);
+  }
+
+  appendUploadChunk(uploadId: string, offset: number, chunk: Blob) {
+    const form = new FormData();
+    form.append('chunk', chunk, 'chunk.bin');
+    return this.request<{ id: string; received: number; total: number; complete: boolean }>(
+      `/api/uploads/${encodeURIComponent(uploadId)}?offset=${offset}`,
+      { method: 'PATCH', body: form },
+    );
+  }
+
+  completeUpload(uploadId: string) {
+    return this.request<{ status: string; name: string }>(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, { method: 'POST' });
+  }
+
+  cancelUpload(uploadId: string) {
+    return this.request<{ status: string }>(`/api/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE' });
   }
 }
 
