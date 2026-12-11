@@ -56,9 +56,41 @@ function isTransferEntry(value: unknown): value is TransferEntry {
 const RECENTS_KEY = 'mobile-drive.recent-ids';
 const TRANSFERS_KEY = 'mobile-drive.resumable-transfers';
 
+function mimeTypeFor(item: DriveMedia): string {
+  if (item.mime && item.mime !== 'application/octet-stream') return item.mime;
+  const extension = item.name.split('.').pop()?.toLowerCase() || '';
+  const mimeByExtension: Record<string, string> = {
+    bmp: 'image/bmp',
+    csv: 'text/csv',
+    doc: 'application/msword',
+    docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    gif: 'image/gif',
+    heic: 'image/heic',
+    jpeg: 'image/jpeg',
+    jpg: 'image/jpeg',
+    pdf: 'application/pdf',
+    png: 'image/png',
+    ppt: 'application/vnd.ms-powerpoint',
+    pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    rtf: 'application/rtf',
+    svg: 'image/svg+xml',
+    txt: 'text/plain',
+    webp: 'image/webp',
+    xls: 'application/vnd.ms-excel',
+    xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  };
+  return mimeByExtension[extension] || 'application/octet-stream';
+}
+
+function isImageFile(item: DriveMedia): boolean {
+  return (item.mime?.startsWith('image/') === true && item.mime !== 'image/svg+xml')
+    || /^(bmp|gif|heic|jpe?g|png|webp)$/i.test(item.name.split('.').pop() || '');
+}
+
 function driveFileType(item: DriveMedia): string {
   const extension = item.name.split('.').pop()?.toLowerCase() || '';
-  if (item.mime?.startsWith('image/') || /^(aep|ai|css|csv|doc|docx|eps|gltf|html|js|json|obj|pdf|ppt|pptx|prproj|psd|sql|svg|txt|xls|xlsx)$/.test(extension)) return 'document';
+  if (item.mime?.startsWith('image/') || /^(bmp|gif|heic|jpe?g|png|svg|tiff?|webp)$/.test(extension)) return 'image';
+  if (/^(aep|ai|css|csv|doc|docx|eps|gltf|html|js|json|obj|pdf|ppt|pptx|prproj|psd|sql|txt|xls|xlsx)$/.test(extension)) return 'document';
   if (item.mime?.startsWith('video/') || /^(mov|mp4)$/.test(extension)) return 'video';
   if (item.mime?.startsWith('audio/') || /^(mp3|wav)$/.test(extension)) return 'audio';
   if (/^(zip|rar|7z|tar|gz)$/.test(extension)) return 'archive';
@@ -201,13 +233,13 @@ function FileManager() {
     await AsyncStorage.setItem(RECENTS_KEY, JSON.stringify(next));
   }
 
-  function openMedia(item: DriveMedia) {
+  async function openMedia(item: DriveMedia) {
     void markRecent(item);
-    if (/^(jpe?g|png|gif|heic|webp|bmp)$/i.test(item.name.split('.').pop() || '')) {
+    if (isImageFile(item)) {
       setPreview(item);
       return;
     }
-    void Linking.openURL(driveApi.streamUrl(item)).catch(() => setMessage(`Could not open ${item.name}.`));
+    await downloadItem(item);
   }
 
   async function uploadFiles() {
@@ -495,11 +527,15 @@ function FileManager() {
 
   async function shareItem(item: DriveMedia) {
     try {
-      const url = driveApi.streamUrl(item);
-      if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(url, { dialogTitle: item.name });
-      else await Linking.openURL(url);
-    } catch {
-      setMessage(`Could not share ${item.name}.`);
+      const destination = new File(Paths.cache, item.name);
+      const downloaded = await File.downloadFileAsync(driveApi.streamUrl(item), destination, { idempotent: true });
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(downloaded.uri, { dialogTitle: item.name, mimeType: mimeTypeFor(item) });
+      } else {
+        await Linking.openURL(downloaded.uri);
+      }
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : `Could not share ${item.name}.`);
     }
   }
 
@@ -507,7 +543,9 @@ function FileManager() {
     try {
       const destination = new File(Paths.cache, item.name);
       const downloaded = await File.downloadFileAsync(driveApi.streamUrl(item), destination, { idempotent: true });
-      if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(downloaded.uri, { dialogTitle: item.name });
+      if (await Sharing.isAvailableAsync()) {
+        await Sharing.shareAsync(downloaded.uri, { dialogTitle: item.name, mimeType: mimeTypeFor(item) });
+      }
       else await Linking.openURL(downloaded.uri);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : `Could not download ${item.name}.`);
@@ -652,7 +690,7 @@ function FileManager() {
         {renderSearch()}
         {tab === 'Files' ? <View style={styles.breadcrumbs}>{path.map((crumb, index) => <Pressable key={`${crumb.id}-${index}`} onPress={() => openBreadcrumb(index)} style={styles.breadcrumb}><Text numberOfLines={1} style={[styles.breadcrumbText, index === path.length - 1 && styles.breadcrumbSelected]}>{crumb.name}</Text>{index < path.length - 1 ? <Ionicons name="chevron-forward" size={14} color={colors.textMuted} /> : null}</Pressable>)}</View> : null}
         <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.filterChips}>
-          {[['all', 'All'], ['document', 'Documents'], ['audio', 'Audio'], ['video', 'Video'], ['archive', 'Archives'], ['other', 'Other']].map(([value, label]) => <Pressable key={value} onPress={() => setTypeFilter(value)} style={[styles.filterChip, typeFilter === value && styles.filterChipSelected]}><Text style={[styles.filterChipText, typeFilter === value && styles.filterChipTextSelected]}>{label}</Text></Pressable>)}
+          {[['all', 'All'], ['image', 'Images'], ['document', 'Documents'], ['audio', 'Audio'], ['video', 'Video'], ['archive', 'Archives'], ['other', 'Other']].map(([value, label]) => <Pressable key={value} onPress={() => setTypeFilter(value)} style={[styles.filterChip, typeFilter === value && styles.filterChipSelected]}><Text style={[styles.filterChipText, typeFilter === value && styles.filterChipTextSelected]}>{label}</Text></Pressable>)}
           <Pressable onPress={() => setSizeFilter((value) => value === 'all' ? 'small' : value === 'small' ? 'medium' : value === 'medium' ? 'large' : 'all')} style={[styles.filterChip, sizeFilter !== 'all' && styles.filterChipSelected]}><Text style={[styles.filterChipText, sizeFilter !== 'all' && styles.filterChipTextSelected]}>{sizeFilter === 'all' ? 'Any size' : sizeFilter === 'small' ? '< 10 MB' : sizeFilter === 'medium' ? '10–100 MB' : '> 100 MB'}</Text></Pressable>
           <Pressable onPress={() => setDateFilter((value) => value === 'all' ? 'today' : value === 'today' ? 'week' : value === 'week' ? 'month' : 'all')} style={[styles.filterChip, dateFilter !== 'all' && styles.filterChipSelected]}><Text style={[styles.filterChipText, dateFilter !== 'all' && styles.filterChipTextSelected]}>{dateFilter === 'all' ? 'Any date' : dateFilter === 'today' ? 'Today' : dateFilter === 'week' ? '7 days' : '30 days'}</Text></Pressable>
         </ScrollView>

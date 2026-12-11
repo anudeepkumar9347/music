@@ -67,6 +67,7 @@ export class DriveApi {
   stats() { return this.request<DriveStats>('/api/stats'); }
   async search(query: string) { return (await this.request<DriveMedia[]>(`/api/search?q=${encodeURIComponent(query)}`)).filter((item) => item.kind === 'file'); }
   streamUrl(item: DriveMedia) { return `${API_URL}/api/media/${item.id}?token=${encodeURIComponent(API_TOKEN)}`; }
+  thumbnailUrl(item: DriveMedia) { return `${API_URL}/api/thumbnails/${item.id}?token=${encodeURIComponent(API_TOKEN)}`; }
 
   createFolder(name: string, parentId: number | null) {
     return this.request<DriveFolder>('/api/folders', {
@@ -135,6 +136,7 @@ export class DriveApi {
   createUploadSession(name: string, total: number, folderId: number | null) {
     const params = new URLSearchParams({ name, total: String(total) });
     if (folderId != null) params.set('folder_id', String(folderId));
+    params.set('drive_upload', 'true');
     return this.request<{ id: string; received: number; total: number }>(`/api/uploads?${params}`, { method: 'POST' });
   }
 
@@ -152,7 +154,7 @@ export class DriveApi {
   }
 
   completeUpload(uploadId: string) {
-    return this.request<{ status: string; name: string }>(`/api/uploads/${encodeURIComponent(uploadId)}/complete`, { method: 'POST' });
+    return this.request<{ status: string; name: string }>(`/api/uploads/${encodeURIComponent(uploadId)}/complete?drive_upload=true`, { method: 'POST' });
   }
 
   cancelUpload(uploadId: string) {

@@ -53,7 +53,8 @@ export function FinderThumbnail({ node, size = 'lg', childCount }: FinderThumbna
   }
 
   // Real image or extracted video frame thumbnail framed like macOS Finder
-  if ((node.kind === 'image' || node.kind === 'video') && node.thumbnailUrl && !imgError) {
+  const imageUrl = node.thumbnailUrl || (node.kind === 'image' ? node.previewUrl : undefined);
+  if ((node.kind === 'image' || node.kind === 'video') && imageUrl && !imgError) {
     const isSmall = size === 'sm' || size === 'md';
     return (
       <div
@@ -66,7 +67,7 @@ export function FinderThumbnail({ node, size = 'lg', childCount }: FinderThumbna
         }`}
       >
         <img
-          src={node.thumbnailUrl}
+          src={imageUrl}
           alt={node.name}
           referrerPolicy="no-referrer"
           onError={() => setImgError(true)}

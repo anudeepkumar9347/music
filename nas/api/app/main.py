@@ -122,7 +122,7 @@ def initialise() -> None:
         db.execute("CREATE TABLE IF NOT EXISTS favorites (media_id INTEGER PRIMARY KEY, created_at TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS audit_events (id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, subject TEXT NOT NULL, created_at TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS upload_sessions (id TEXT PRIMARY KEY, name TEXT NOT NULL, total INTEGER NOT NULL, received INTEGER NOT NULL DEFAULT 0, path TEXT NOT NULL, created_at TEXT NOT NULL)")
-        for statement in ("ALTER TABLE media ADD COLUMN title TEXT", "ALTER TABLE media ADD COLUMN artist TEXT", "ALTER TABLE media ADD COLUMN album TEXT", "ALTER TABLE media ADD COLUMN lyrics TEXT", "ALTER TABLE media ADD COLUMN subtitle TEXT", "ALTER TABLE media ADD COLUMN artwork_path TEXT", "ALTER TABLE media ADD COLUMN dominant_color TEXT", "ALTER TABLE media ADD COLUMN checksum TEXT", "ALTER TABLE media ADD COLUMN folder_id INTEGER", "ALTER TABLE media ADD COLUMN media_type TEXT", "ALTER TABLE media ADD COLUMN duration REAL", "ALTER TABLE media ADD COLUMN language TEXT", "ALTER TABLE media ADD COLUMN genre TEXT", "ALTER TABLE media ADD COLUMN description TEXT", "ALTER TABLE media ADD COLUMN release_date TEXT", "ALTER TABLE media ADD COLUMN external_id TEXT", "ALTER TABLE media ADD COLUMN metadata_provider TEXT", "ALTER TABLE media ADD COLUMN metadata_checked_at TEXT", "ALTER TABLE media ADD COLUMN deleted_at TEXT", "ALTER TABLE folders ADD COLUMN deleted_at TEXT", "ALTER TABLE upload_sessions ADD COLUMN folder_id INTEGER"):
+        for statement in ("ALTER TABLE media ADD COLUMN title TEXT", "ALTER TABLE media ADD COLUMN artist TEXT", "ALTER TABLE media ADD COLUMN album TEXT", "ALTER TABLE media ADD COLUMN lyrics TEXT", "ALTER TABLE media ADD COLUMN subtitle TEXT", "ALTER TABLE media ADD COLUMN artwork_path TEXT", "ALTER TABLE media ADD COLUMN dominant_color TEXT", "ALTER TABLE media ADD COLUMN checksum TEXT", "ALTER TABLE media ADD COLUMN folder_id INTEGER", "ALTER TABLE media ADD COLUMN media_type TEXT", "ALTER TABLE media ADD COLUMN duration REAL", "ALTER TABLE media ADD COLUMN language TEXT", "ALTER TABLE media ADD COLUMN genre TEXT", "ALTER TABLE media ADD COLUMN description TEXT", "ALTER TABLE media ADD COLUMN release_date TEXT", "ALTER TABLE media ADD COLUMN external_id TEXT", "ALTER TABLE media ADD COLUMN metadata_provider TEXT", "ALTER TABLE media ADD COLUMN metadata_checked_at TEXT", "ALTER TABLE media ADD COLUMN deleted_at TEXT", "ALTER TABLE folders ADD COLUMN deleted_at TEXT", "ALTER TABLE upload_sessions ADD COLUMN folder_id INTEGER", "ALTER TABLE upload_sessions ADD COLUMN drive_upload INTEGER NOT NULL DEFAULT 0"):
             try:
                 db.execute(statement)
             except sqlite3.OperationalError:
@@ -849,6 +849,46 @@ def artwork(media_id: int, _: None = Depends(require_token)) -> FileResponse:
     return FileResponse(path, media_type="image/jpeg")
 
 
+@app.get("/api/thumbnails/{media_id}")
+def media_thumbnail(media_id: int, _: None = Depends(require_token)) -> FileResponse:
+    with connection() as db:
+        row = db.execute("SELECT path, mime, checksum FROM media WHERE id = ? AND deleted_at IS NULL", (media_id,)).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Media not found")
+    path = (MEDIA_ROOT / row["path"]).resolve()
+    if MEDIA_ROOT.resolve() not in path.parents or not path.is_file():
+        raise HTTPException(status_code=404, detail="Media file not found")
+    if not (row["mime"] or "").startswith("image/"):
+        raise HTTPException(status_code=415, detail="Thumbnails are only available for image files")
+    if Image is None:
+        return FileResponse(path, media_type=row["mime"])
+
+    cache_key = hashlib.sha256(
+        f"{media_id}:{row['checksum'] or ''}:{path.stat().st_mtime_ns}:{path.stat().st_size}".encode()
+    ).hexdigest()
+    thumbnail_path = ARTWORK_ROOT / f"{cache_key}-thumbnail.jpg"
+    if not thumbnail_path.is_file():
+        try:
+            with Image.open(path) as image:
+                image.thumbnail((384, 384))
+                rgba = image.convert("RGBA")
+                thumbnail = Image.new("RGB", rgba.size, "white")
+                thumbnail.paste(rgba, mask=rgba.getchannel("A"))
+                output = io.BytesIO()
+                thumbnail.save(output, format="JPEG", quality=82, optimize=True)
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=422, detail="Could not generate image thumbnail") from error
+        descriptor, temporary_name = tempfile.mkstemp(prefix=".thumbnail-", suffix=".tmp", dir=ARTWORK_ROOT)
+        temporary_path = Path(temporary_name)
+        try:
+            with os.fdopen(descriptor, "wb") as output_file:
+                output_file.write(output.getvalue())
+            os.replace(temporary_path, thumbnail_path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+    return FileResponse(thumbnail_path, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=86400"})
+
+
 @app.get("/api/media/{media_id}/subtitles")
 def subtitles(media_id: int, _: None = Depends(require_token)) -> list[dict[str, str]]:
     with connection() as db:
@@ -1270,6 +1310,7 @@ def upload(
     metadata_provider: str | None = Form(default=None),
     edited_fields: str = Form(default="[]"),
     artwork_url: str | None = Form(default=None),
+    drive_upload: bool = Form(default=False),
     _: None = Depends(require_token),
 ) -> dict[str, str]:
     safe_name = Path((file.filename or "upload.bin").replace("\\", "/")).name
@@ -1292,7 +1333,7 @@ def upload(
                 destination.unlink(missing_ok=True)
                 raise HTTPException(status_code=413, detail="Upload exceeds storage limit")
             output.write(chunk)
-    scan_library(enrich_external=not metadata_confirmed)
+    scan_library(enrich_external=not metadata_confirmed and not drive_upload)
     if metadata_confirmed:
         with connection() as db:
             row = db.execute("SELECT id, checksum FROM media WHERE path = ?", (relative_path.as_posix(),)).fetchone()
@@ -1327,6 +1368,10 @@ def upload(
                 if changes:
                     db.execute(f"UPDATE media SET {', '.join(f'{key} = ?' for key in changes)} WHERE id = ?", (*changes.values(), row["id"]))
                     db.commit()
+    if drive_upload:
+        with connection() as db:
+            db.execute("UPDATE media SET kind = 'file', media_type = 'file' WHERE path = ?", (relative_path.as_posix(),))
+            db.commit()
     audit("upload.create", safe_name)
     return {"status": "indexed", "name": safe_name}
 
@@ -1336,6 +1381,7 @@ def create_upload(
     name: str,
     total: int = Query(..., gt=0),
     folder_id: int | None = Query(default=None),
+    drive_upload: bool = Query(default=False),
     _: None = Depends(require_token),
 ) -> dict[str, Any]:
     safe_name = Path(name.replace("\\", "/")).name
@@ -1352,7 +1398,7 @@ def create_upload(
         relative = folder_path(db, folder_id) / safe_name
         if (IMPORT_ROOT / relative).exists() or (MEDIA_ROOT / relative).exists() or db.execute("SELECT 1 FROM media WHERE path = ?", (relative.as_posix(),)).fetchone():
             raise HTTPException(status_code=409, detail="A file with that name already exists in the destination")
-        db.execute("INSERT INTO upload_sessions(id, name, total, path, created_at, folder_id) VALUES(?, ?, ?, ?, ?, ?)", (upload_id, safe_name, total, str(path), datetime.now(timezone.utc).isoformat(), folder_id))
+        db.execute("INSERT INTO upload_sessions(id, name, total, path, created_at, folder_id, drive_upload) VALUES(?, ?, ?, ?, ?, ?, ?)", (upload_id, safe_name, total, str(path), datetime.now(timezone.utc).isoformat(), folder_id, int(bool(drive_upload))))
         db.commit()
     path.touch()
     return {"id": upload_id, "received": 0, "total": total}
@@ -1429,7 +1475,11 @@ def _move_upload_file(source: Path, destination: Path) -> None:
 
 
 @app.post("/api/uploads/{upload_id}/complete")
-def complete_upload(upload_id: str, _: None = Depends(require_token)) -> dict[str, str]:
+def complete_upload(
+    upload_id: str,
+    drive_upload: bool = Query(default=False),
+    _: None = Depends(require_token),
+) -> dict[str, str]:
     with UPLOAD_SESSION_LOCK:
         with connection() as db:
             session = db.execute("SELECT * FROM upload_sessions WHERE id = ?", (upload_id,)).fetchone()
@@ -1452,7 +1502,11 @@ def complete_upload(upload_id: str, _: None = Depends(require_token)) -> dict[st
             _move_upload_file(source, destination)
             db.execute("DELETE FROM upload_sessions WHERE id = ?", (upload_id,))
             db.commit()
-    scan_library()
+    scan_library(enrich_external=not (session["drive_upload"] or drive_upload))
+    if session["drive_upload"] or drive_upload:
+        with connection() as db:
+            db.execute("UPDATE media SET kind = 'file', media_type = 'file' WHERE path = ?", (relative.as_posix(),))
+            db.commit()
     audit("upload.create", name)
     return {"status": "indexed", "name": name}
 

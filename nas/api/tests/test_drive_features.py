@@ -173,6 +173,55 @@ class DriveFeatureTests(unittest.TestCase):
         self.assertEqual(stored.read_bytes(), payload)
         self.assertFalse(source.exists())
 
+    def test_drive_video_upload_stays_out_of_movies_library(self):
+        payload = b"drive video"
+        session = main.create_upload("clip.mp4", len(payload), None, True, None)
+        main.append_upload(
+            session["id"],
+            offset=0,
+            chunk=UploadFile(filename="chunk.bin", file=io.BytesIO(payload)),
+            _=None,
+        )
+
+        main.complete_upload(session["id"], None)
+
+        self.assertEqual([item["name"] for item in main.library(kind="file", _=None)], ["clip.mp4"])
+        self.assertEqual(main.library(kind="movie", _=None), [])
+
+    def test_non_drive_video_upload_remains_in_movies_library(self):
+        payload = b"movie video"
+        session = main.create_upload("film.mp4", len(payload), None, False, None)
+        main.append_upload(
+            session["id"],
+            offset=0,
+            chunk=UploadFile(filename="chunk.bin", file=io.BytesIO(payload)),
+            _=None,
+        )
+
+        main.complete_upload(session["id"], None)
+
+        self.assertEqual(main.library(kind="file", _=None), [])
+        self.assertEqual([item["name"] for item in main.library(kind="movie", _=None)], ["film.mp4"])
+
+    def test_image_thumbnail_is_resized_and_cached(self):
+        if main.Image is None:
+            self.skipTest("Pillow is not installed")
+        image_path = main.MEDIA_ROOT / "photo.png"
+        main.Image.new("RGB", (800, 600), color="blue").save(image_path)
+        with main.connection() as db:
+            cursor = db.execute(
+                "INSERT INTO media(name, path, kind, size, mime, checksum, created_at) VALUES(?, ?, 'file', ?, 'image/png', 'image-checksum', ?)",
+                ("photo.png", "photo.png", image_path.stat().st_size, "2026-01-01T00:00:00+00:00"),
+            )
+            db.commit()
+        media_id = int(cursor.lastrowid)
+
+        response = main.media_thumbnail(media_id, None)
+
+        with main.Image.open(response.path) as thumbnail:
+            self.assertLessEqual(max(thumbnail.size), 384)
+        self.assertEqual(main.media_thumbnail(media_id, None).path, response.path)
+
     def test_bulk_progress_returns_saved_positions(self):
         first_id = self.add_media("first.mp4")
         second_id = self.add_media("second.mp4")

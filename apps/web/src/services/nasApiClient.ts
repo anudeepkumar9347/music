@@ -264,7 +264,7 @@ function mapMediaToDrive(
     isFavorite: favoriteIds.has(media.id),
     isTrashed: trashed || Boolean(media.deleted_at),
     trashedAt: media.deleted_at,
-    thumbnailUrl: artworkUrl,
+    thumbnailUrl: artworkUrl || (inferred.kind === 'image' ? withToken(config, `/api/thumbnails/${media.id}`) : undefined),
     previewUrl: streamUrl,
     duration: media.duration || undefined,
   };
@@ -744,6 +744,7 @@ export const liveNasApi = {
     } else {
       const query = new URLSearchParams({ name: file.name, total: String(file.size) });
       if (folderId) query.set('folder_id', String(numericId(folderId, 'folder')));
+      query.set('drive_upload', 'true');
       const session = await nasFetch<{ id: string; received: number }>(
         config,
         `/api/uploads?${query.toString()}`,
@@ -771,7 +772,7 @@ export const liveNasApi = {
 
     const completed = await nasFetch<{ status: string; name: string }>(
       config,
-      `/api/uploads/${encodeURIComponent(uploadId)}/complete`,
+      `/api/uploads/${encodeURIComponent(uploadId)}/complete?drive_upload=true`,
       { method: 'POST', signal: options.signal, timeoutMs: 30000 }
     );
     return { ...completed, uploadId };

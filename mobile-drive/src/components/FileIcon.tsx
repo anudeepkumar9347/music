@@ -1,6 +1,7 @@
+import { useState } from 'react';
 import { Image, StyleSheet, View } from 'react-native';
 
-import { DriveFolder, DriveMedia } from '../driveApi';
+import { DriveFolder, DriveMedia, driveApi } from '../driveApi';
 
 const fileThumbnails: Record<string, number> = {
   txt: require('../../thumbnials/txt.png'), docx: require('../../thumbnials/docx.png'), xlsx: require('../../thumbnials/xlsx.png'),
@@ -24,15 +25,25 @@ export function FileIcon({ item, size = 82, folderHasItems = false }: {
   size?: number;
   folderHasItems?: boolean;
 }) {
+  const [imageError, setImageError] = useState(false);
   const isFolder = !('kind' in item);
   const extension = isFolder ? '' : item.name.split('.').pop()?.toLowerCase() || '';
+  const isImage = !isFolder && (
+    (item.mime?.startsWith('image/') && item.mime !== 'image/svg+xml') ||
+    /^(bmp|gif|heic|jpe?g|png|webp)$/.test(extension)
+  );
   const source = isFolder
     ? folderHasItems ? folderWithFilesThumbnail : emptyFolderThumbnail
     : fileThumbnails[extension] || fallbackThumbnail;
 
   return (
     <View style={[styles.frame, { width: size, height: size }]}>
-      <Image source={source} style={styles.image} resizeMode="contain" />
+      <Image
+        source={isImage && !imageError ? { uri: driveApi.thumbnailUrl(item) } : source}
+        style={[styles.image, isImage && !imageError && styles.imagePreview]}
+        resizeMode={isImage && !imageError ? 'cover' : 'contain'}
+        onError={isImage ? () => setImageError(true) : undefined}
+      />
     </View>
   );
 }
@@ -40,4 +51,5 @@ export function FileIcon({ item, size = 82, folderHasItems = false }: {
 const styles = StyleSheet.create({
   frame: { alignItems: 'center', justifyContent: 'center' },
   image: { width: '100%', height: '100%' },
+  imagePreview: { borderRadius: 8 },
 });
