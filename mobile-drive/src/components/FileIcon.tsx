@@ -32,6 +32,7 @@ export function FileIcon({ item, size = 82, folderHasItems = false }: {
     (item.mime?.startsWith('image/') && item.mime !== 'image/svg+xml') ||
     /^(bmp|gif|heic|jpe?g|png|webp)$/.test(extension)
   );
+  const isPdf = !isFolder && (item.mime === 'application/pdf' || extension === 'pdf');
   const source = isFolder
     ? folderHasItems ? folderWithFilesThumbnail : emptyFolderThumbnail
     : fileThumbnails[extension] || fallbackThumbnail;
@@ -39,10 +40,10 @@ export function FileIcon({ item, size = 82, folderHasItems = false }: {
   return (
     <View style={[styles.frame, { width: size, height: size }]}>
       <Image
-        source={isImage && !imageError ? { uri: driveApi.thumbnailUrl(item) } : source}
-        style={[styles.image, isImage && !imageError && styles.imagePreview]}
+        source={(isImage || isPdf) && !imageError ? { uri: driveApi.thumbnailUrl(item) } : source}
+        style={[styles.image, (isImage || isPdf) && !imageError && styles.imagePreview]}
         resizeMode={isImage && !imageError ? 'cover' : 'contain'}
-        onError={isImage ? () => setImageError(true) : undefined}
+        onError={isImage || isPdf ? () => setImageError(true) : undefined}
       />
     </View>
   );

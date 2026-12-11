@@ -530,7 +530,7 @@ function FileManager() {
       const destination = new File(Paths.cache, item.name);
       const downloaded = await File.downloadFileAsync(driveApi.streamUrl(item), destination, { idempotent: true });
       if (await Sharing.isAvailableAsync()) {
-        await Sharing.shareAsync(downloaded.uri, { dialogTitle: item.name, mimeType: mimeTypeFor(item) });
+        await Sharing.shareAsync(downloaded.uri, { dialogTitle: `Open ${item.name} with`, mimeType: mimeTypeFor(item) });
       } else {
         await Linking.openURL(downloaded.uri);
       }
@@ -544,13 +544,16 @@ function FileManager() {
       const destination = new File(Paths.cache, item.name);
       const downloaded = await File.downloadFileAsync(driveApi.streamUrl(item), destination, { idempotent: true });
       if (await Sharing.isAvailableAsync()) {
-        await Sharing.shareAsync(downloaded.uri, { dialogTitle: item.name, mimeType: mimeTypeFor(item) });
+        await Sharing.shareAsync(downloaded.uri, { dialogTitle: `Open ${item.name} with`, mimeType: mimeTypeFor(item) });
       }
       else await Linking.openURL(downloaded.uri);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : `Could not download ${item.name}.`);
     }
   }
+
+  const galleryImages = visibleItems.filter(isImageFile);
+  const previewIndex = preview ? galleryImages.findIndex((item) => item.id === preview.id) : -1;
 
   const moveFolders = useMemo(() => {
     if (!moveTarget || 'kind' in moveTarget) return folders;
@@ -832,7 +835,11 @@ function FileManager() {
         <Text numberOfLines={1} style={styles.previewTitle}>{preview?.name}</Text>
         {preview ? <Pressable onPress={() => void shareItem(preview)} style={styles.previewAction}><Ionicons name="share-outline" size={21} color="#fff" /></Pressable> : null}
       </View>
-      {preview ? <Image source={{ uri: driveApi.streamUrl(preview) }} style={{ width: '100%', height: '80%' }} resizeMode="contain" /> : null}
+      {preview ? <View style={{ flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+        {galleryImages.length > 1 ? <Pressable accessibilityLabel="Previous image" onPress={() => setPreview(galleryImages[(previewIndex - 1 + galleryImages.length) % galleryImages.length])} style={styles.previewAction}><Ionicons name="chevron-back" size={30} color="#fff" /></Pressable> : null}
+        <Image source={{ uri: driveApi.streamUrl(preview) }} style={{ flex: 1, height: '80%' }} resizeMode="contain" />
+        {galleryImages.length > 1 ? <Pressable accessibilityLabel="Next image" onPress={() => setPreview(galleryImages[(previewIndex + 1) % galleryImages.length])} style={styles.previewAction}><Ionicons name="chevron-forward" size={30} color="#fff" /></Pressable> : null}
+      </View> : null}
       </View>
     </Modal>
   </SafeAreaView>;

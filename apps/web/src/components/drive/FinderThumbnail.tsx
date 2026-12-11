@@ -54,7 +54,7 @@ export function FinderThumbnail({ node, size = 'lg', childCount }: FinderThumbna
 
   // Real image or extracted video frame thumbnail framed like macOS Finder
   const imageUrl = node.thumbnailUrl || (node.kind === 'image' ? node.previewUrl : undefined);
-  if ((node.kind === 'image' || node.kind === 'video') && imageUrl && !imgError) {
+  if ((node.kind === 'image' || node.kind === 'video' || node.kind === 'pdf') && imageUrl && !imgError) {
     const isSmall = size === 'sm' || size === 'md';
     return (
       <div
@@ -71,7 +71,7 @@ export function FinderThumbnail({ node, size = 'lg', childCount }: FinderThumbna
           alt={node.name}
           referrerPolicy="no-referrer"
           onError={() => setImgError(true)}
-          className="h-full w-full object-cover"
+          className={`h-full w-full ${node.kind === 'pdf' ? 'bg-white object-contain p-1' : 'object-cover'}`}
         />
         {node.kind === 'video' && (
           <div className="absolute inset-0 flex items-center justify-center bg-black/25">

@@ -264,7 +264,9 @@ function mapMediaToDrive(
     isFavorite: favoriteIds.has(media.id),
     isTrashed: trashed || Boolean(media.deleted_at),
     trashedAt: media.deleted_at,
-    thumbnailUrl: artworkUrl || (inferred.kind === 'image' ? withToken(config, `/api/thumbnails/${media.id}`) : undefined),
+    thumbnailUrl: inferred.kind === 'image' || inferred.kind === 'pdf'
+      ? withToken(config, `/api/thumbnails/${media.id}`)
+      : artworkUrl,
     previewUrl: streamUrl,
     duration: media.duration || undefined,
   };

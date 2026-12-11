@@ -20,6 +20,7 @@
     "expo-sharing",
     "expo-document-picker",
     "expo-status-bar",
+    "./plugins/withCmakeStaging",
     [
       "expo-build-properties",
       {

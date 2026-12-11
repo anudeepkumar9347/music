@@ -858,10 +858,9 @@ def media_thumbnail(media_id: int, _: None = Depends(require_token)) -> FileResp
     path = (MEDIA_ROOT / row["path"]).resolve()
     if MEDIA_ROOT.resolve() not in path.parents or not path.is_file():
         raise HTTPException(status_code=404, detail="Media file not found")
-    if not (row["mime"] or "").startswith("image/"):
-        raise HTTPException(status_code=415, detail="Thumbnails are only available for image files")
-    if Image is None:
-        return FileResponse(path, media_type=row["mime"])
+    is_pdf = (row["mime"] or "") == "application/pdf" or path.suffix.lower() == ".pdf"
+    if not (row["mime"] or "").startswith("image/") and not is_pdf:
+        raise HTTPException(status_code=415, detail="Thumbnails are only available for images and PDFs")
 
     cache_key = hashlib.sha256(
         f"{media_id}:{row['checksum'] or ''}:{path.stat().st_mtime_ns}:{path.stat().st_size}".encode()
@@ -869,15 +868,28 @@ def media_thumbnail(media_id: int, _: None = Depends(require_token)) -> FileResp
     thumbnail_path = ARTWORK_ROOT / f"{cache_key}-thumbnail.jpg"
     if not thumbnail_path.is_file():
         try:
-            with Image.open(path) as image:
-                image.thumbnail((384, 384))
-                rgba = image.convert("RGBA")
-                thumbnail = Image.new("RGB", rgba.size, "white")
-                thumbnail.paste(rgba, mask=rgba.getchannel("A"))
-                output = io.BytesIO()
-                thumbnail.save(output, format="JPEG", quality=82, optimize=True)
-        except (OSError, ValueError) as error:
-            raise HTTPException(status_code=422, detail="Could not generate image thumbnail") from error
+            output = io.BytesIO()
+            if is_pdf:
+                import pymupdf
+
+                with pymupdf.open(path) as document:
+                    if document.page_count == 0:
+                        raise ValueError("PDF has no pages")
+                    pixmap = document[0].get_pixmap(matrix=pymupdf.Matrix(0.7, 0.7), alpha=False)
+                    page_image = pixmap.pil_image()
+                    page_image.thumbnail((384, 384))
+                    page_image.save(output, format="JPEG", quality=82, optimize=True)
+            else:
+                if Image is None:
+                    return FileResponse(path, media_type=row["mime"])
+                with Image.open(path) as image:
+                    image.thumbnail((384, 384))
+                    rgba = image.convert("RGBA")
+                    thumbnail = Image.new("RGB", rgba.size, "white")
+                    thumbnail.paste(rgba, mask=rgba.getchannel("A"))
+                    thumbnail.save(output, format="JPEG", quality=82, optimize=True)
+        except (OSError, ValueError, ImportError) as error:
+            raise HTTPException(status_code=422, detail="Could not generate file thumbnail") from error
         descriptor, temporary_name = tempfile.mkstemp(prefix=".thumbnail-", suffix=".tmp", dir=ARTWORK_ROOT)
         temporary_path = Path(temporary_name)
         try:
