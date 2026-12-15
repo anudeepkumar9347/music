@@ -14,6 +14,7 @@ import {
   ListEnd,
   ListMusic,
   ListPlus,
+  LoaderCircle,
   Mic2,
   Music,
   Pause,
@@ -34,10 +35,11 @@ import {
   X,
 } from 'lucide-react';
 import { useNas } from '../../context/NasContext';
-import { liveNasApi } from '../../services/nasApiClient';
-import { MusicPlaylist, MusicTrack } from '../../types/nas';
+import { formatNasError, liveNasApi } from '../../services/nasApiClient';
+import { MediaUploadProgress, MusicPlaylist, MusicTrack } from '../../types/nas';
 import { formatBytes, formatDuration } from '../../utils/format';
 import { inspectAudioFile } from '../../utils/mediaInspect';
+import { MediaUploadStatus } from '../shell/MediaUploadStatus';
 
 type SmartPlaylistKey = 'lossless' | 'most_played' | 'this_month';
 type MusicNavView = 'tracks' | 'liked' | 'recent' | 'albums' | 'artists' | 'smart' | 'playlist';
@@ -60,6 +62,8 @@ interface PendingTrackDraft {
   artworkUrl?: string;
   playlistIds: string[];
   extractedFromId3?: boolean;
+  metadataProvider?: string;
+  externalId?: string;
 }
 
 interface MusicCatalogMatch {
@@ -71,6 +75,8 @@ interface MusicCatalogMatch {
   releaseDate: string;
   description: string;
   artworkUrl?: string;
+  metadataProvider?: string;
+  externalId?: string;
 }
 
 function AlbumArt({
@@ -178,12 +184,17 @@ export function MusicApp() {
   const [uploadDrafts, setUploadDrafts] = useState<PendingTrackDraft[] | null>(null);
   const [activeDraftIdx, setActiveDraftIdx] = useState(0);
   const [catalogMatches, setCatalogMatches] = useState<MusicCatalogMatch[]>([]);
+  const [isLookingUp, setIsLookingUp] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<MediaUploadProgress | null>(null);
+  const [uploadError, setUploadError] = useState<{ code: string; message: string } | null>(null);
   const [addToPlTrackId, setAddToPlTrackId] = useState<string | null>(null);
 
   const audioFileInputRef = useRef<HTMLInputElement | null>(null);
   const artworkInputRef = useRef<HTMLInputElement | null>(null);
   const drawerArtworkInputRef = useRef<HTMLInputElement | null>(null);
   const lrcFileInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
 
   // Sync inspectedTrackId to draftEdit
   const liveInspectedTrack = useMemo(
@@ -422,9 +433,23 @@ export function MusicApp() {
     setUploadDrafts(drafts);
     setActiveDraftIdx(0);
     setCatalogMatches([]);
+    setUploadError(null);
+    setUploadProgress(null);
+  };
+
+  const closeUploadModal = (draftsToRevoke: PendingTrackDraft[] | null = uploadDrafts) => {
+    draftsToRevoke?.forEach((draft) => {
+      if (draft.audioUrl?.startsWith('blob:')) URL.revokeObjectURL(draft.audioUrl);
+      if (draft.artworkUrl?.startsWith('blob:')) URL.revokeObjectURL(draft.artworkUrl);
+    });
+    setUploadDrafts(null);
+    setCatalogMatches([]);
+    setUploadError(null);
+    setUploadProgress(null);
   };
 
   const handleLookupCatalog = async (draft: PendingTrackDraft) => {
+    setIsLookingUp(true);
     try {
       const metadata = await liveNasApi.lookupMetadata(connection, draft.fileName, 'music');
       if (metadata.matched !== true) {
@@ -441,14 +466,56 @@ export function MusicApp() {
         releaseDate: typeof metadata.release_date === 'string' ? metadata.release_date : '',
         description: typeof metadata.description === 'string' ? metadata.description : '',
         artworkUrl: typeof metadata.artwork_url === 'string' ? metadata.artwork_url : undefined,
+        metadataProvider: typeof metadata.metadata_provider === 'string' ? metadata.metadata_provider : undefined,
+        externalId: typeof metadata.external_id === 'string' ? metadata.external_id : undefined,
       }]);
     } catch (error) {
+      const formatted = formatNasError(error);
       pushToast({
         tone: 'error',
-        title: 'Metadata lookup failed',
-        description: error instanceof Error ? error.message : 'The NAS API could not look up metadata.',
+        title: `Metadata lookup failed (${formatted.code})`,
+        description: formatted.message,
       });
+    } finally {
+      setIsLookingUp(false);
     }
+  };
+
+  const handleSubmitUploads = async () => {
+    if (!uploadDrafts || isUploading) return;
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    setIsUploading(true);
+    setUploadError(null);
+    setUploadProgress({
+      fileIndex: 0,
+      totalFiles: uploadDrafts.length,
+      fileName: uploadDrafts[0].fileName,
+      phase: 'preparing',
+      bytesUploaded: 0,
+      totalBytes: uploadDrafts[0].size,
+      percent: 0,
+    });
+    const result = await addMusicTracks(uploadDrafts, {
+      signal: controller.signal,
+      onProgress: (progress) => setUploadProgress(progress),
+    });
+    uploadAbortRef.current = null;
+    setIsUploading(false);
+    if (result.ok) {
+      closeUploadModal(uploadDrafts);
+      return;
+    }
+    if (result.uploadedCount > 0) {
+      uploadDrafts.slice(0, result.uploadedCount).forEach((draft) => {
+        if (draft.audioUrl?.startsWith('blob:')) URL.revokeObjectURL(draft.audioUrl);
+        if (draft.artworkUrl?.startsWith('blob:')) URL.revokeObjectURL(draft.artworkUrl);
+      });
+      setUploadDrafts((prev) => (prev ? prev.slice(result.uploadedCount) : null));
+      setActiveDraftIdx(0);
+    }
+    setUploadProgress(null);
+    setUploadError(result.error ?? { code: 'ERR_UPLOAD', message: 'Upload could not be completed.' });
   };
 
   const activeDraft = uploadDrafts ? uploadDrafts[activeDraftIdx] : null;
@@ -1758,7 +1825,9 @@ export function MusicApp() {
       {uploadDrafts && activeDraft && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
-          onClick={() => setUploadDrafts(null)}
+          onClick={() => {
+            if (!isUploading) closeUploadModal();
+          }}
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -1775,8 +1844,9 @@ export function MusicApp() {
               </div>
               <button
                 type="button"
-                onClick={() => setUploadDrafts(null)}
-                className="rounded p-1 text-[#71717A] hover:bg-[#EAEAEA] dark:hover:bg-[#141418]"
+                disabled={isUploading}
+                onClick={() => closeUploadModal()}
+                className="rounded p-1 text-[#71717A] hover:bg-[#EAEAEA] disabled:opacity-40 dark:hover:bg-[#141418]"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1813,11 +1883,12 @@ export function MusicApp() {
                     </span>
                     <button
                       type="button"
+                      disabled={isLookingUp || isUploading}
                       onClick={() => void handleLookupCatalog(activeDraft)}
-                      className="inline-flex items-center gap-1 rounded-md bg-[#E11D48]/12 px-2 py-1 text-[11px] font-medium text-[#E11D48] hover:bg-[#E11D48]/20 dark:text-[#FB7185]"
+                      className="inline-flex items-center gap-1 rounded-md bg-[#E11D48]/12 px-2 py-1 text-[11px] font-medium text-[#E11D48] hover:bg-[#E11D48]/20 disabled:opacity-50 dark:text-[#FB7185]"
                     >
-                      <Sparkles className="h-3 w-3" />
-                      Lookup
+                      {isLookingUp ? <LoaderCircle className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                      {isLookingUp ? 'Looking up…' : 'Lookup'}
                     </button>
                   </div>
                   <div className="space-y-1.5">
@@ -1826,10 +1897,11 @@ export function MusicApp() {
                         Search the NAS metadata provider to find a match.
                       </p>
                     )}
-                    {catalogMatches.map((sug) => (
+                    {catalogMatches.map((sug, idx) => (
                       <button
-                        key={sug.title}
+                        key={`${sug.externalId || sug.title}-${idx}`}
                         type="button"
+                        disabled={isUploading}
                         onClick={() =>
                           updateActiveDraft({
                             title: sug.title,
@@ -1840,9 +1912,11 @@ export function MusicApp() {
                             releaseDate: sug.releaseDate,
                             description: sug.description,
                             artworkUrl: sug.artworkUrl,
+                            metadataProvider: sug.metadataProvider,
+                            externalId: sug.externalId,
                           })
                         }
-                        className="block w-full rounded-lg border border-[#E4E4E7] bg-white p-2 text-left transition-colors hover:border-[#E11D48] dark:border-[#202026] dark:bg-[#0D0D10]"
+                        className="block w-full rounded-lg border border-[#E4E4E7] bg-white p-2 text-left transition-colors hover:border-[#E11D48] disabled:opacity-50 dark:border-[#202026] dark:bg-[#0D0D10]"
                       >
                         <p className="truncate text-xs font-semibold text-[#18181B] dark:text-[#F4F4F5]">{sug.title}</p>
                         <p className="truncate text-[11px] text-[#71717A]">
@@ -1995,22 +2069,45 @@ export function MusicApp() {
               </div>
             </div>
 
+            <MediaUploadStatus
+              uploading={isUploading}
+              progress={uploadProgress}
+              error={uploadError}
+              barColorClass="bg-[#E11D48]"
+            />
+
             <div className="flex items-center justify-end gap-2 border-t border-[#E4E4E7] bg-[#FAFAFA] px-5 py-3 dark:border-[#202026] dark:bg-[#08080A]">
               <button
                 type="button"
-                onClick={() => setUploadDrafts(null)}
-                className="rounded-lg border border-[#E4E4E7] px-3.5 py-1.5 text-xs font-medium text-[#52525B] dark:border-[#202026] dark:text-[#A1A1AA]"
+                onClick={() => {
+                  if (isUploading) {
+                    uploadAbortRef.current?.abort();
+                  } else {
+                    closeUploadModal();
+                  }
+                }}
+                className="rounded-lg border border-[#E4E4E7] px-3.5 py-1.5 text-xs font-medium text-[#52525B] hover:bg-[#F4F4F5] dark:border-[#202026] dark:text-[#A1A1AA] dark:hover:bg-[#141418]"
               >
-                Cancel
+                {isUploading ? 'Cancel Upload' : 'Cancel'}
               </button>
               <button
                 type="button"
-                onClick={async () => {
-                  if (await addMusicTracks(uploadDrafts)) setUploadDrafts(null);
-                }}
-                className="rounded-lg bg-[#E11D48] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#BE123C]"
+                disabled={isUploading}
+                onClick={() => void handleSubmitUploads()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#E11D48] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#BE123C] disabled:cursor-not-allowed disabled:opacity-60"
               >
-                Save {uploadDrafts.length} {uploadDrafts.length === 1 ? 'Track' : 'Tracks'}
+                {isUploading ? (
+                  <>
+                    <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                    {uploadProgress?.phase === 'finalizing'
+                      ? 'Finalizing…'
+                      : `Uploading ${Math.floor(uploadProgress?.percent ?? 0)}%`}
+                  </>
+                ) : (
+                  <>
+                    Save {uploadDrafts.length} {uploadDrafts.length === 1 ? 'Track' : 'Tracks'}
+                  </>
+                )}
               </button>
             </div>
           </div>

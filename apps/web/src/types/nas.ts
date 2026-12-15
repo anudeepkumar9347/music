@@ -393,6 +393,28 @@ export interface MovieItem {
   episodes?: TvEpisode[];
 }
 
+export interface MediaUploadProgress {
+  fileIndex: number;
+  totalFiles: number;
+  fileName: string;
+  phase: 'preparing' | 'uploading' | 'finalizing';
+  bytesUploaded: number;
+  totalBytes: number;
+  percent: number;
+  chunkIndex?: number;
+  totalChunks?: number;
+  speedBytesPerSec?: number;
+}
+
+export interface MediaUploadResult {
+  ok: boolean;
+  uploadedCount: number;
+  error?: {
+    code: string;
+    message: string;
+  };
+}
+
 export interface ToastMessage {
   id: string;
   tone: 'info' | 'success' | 'warning' | 'error';

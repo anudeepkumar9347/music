@@ -1304,6 +1304,61 @@ def favorites(_: None = Depends(require_token)) -> list[dict[str, Any]]:
         return [dict(row) for row in db.execute("SELECT m.* FROM media m JOIN favorites f ON f.media_id = m.id WHERE m.deleted_at IS NULL ORDER BY f.created_at DESC").fetchall()]
 
 
+def _apply_confirmed_metadata(
+    relative_path: Path,
+    safe_name: str,
+    *,
+    title: str | None = None,
+    artist: str | None = None,
+    album: str | None = None,
+    language: str | None = None,
+    genre: str | None = None,
+    description: str | None = None,
+    release_date: str | None = None,
+    media_type: str | None = None,
+    external_id: str | None = None,
+    metadata_provider: str | None = None,
+    edited_fields: str = "[]",
+    artwork: UploadFile | None = None,
+    artwork_url: str | None = None,
+) -> None:
+    """Persist user-confirmed metadata and artwork onto the indexed media row."""
+    with connection() as db:
+        row = db.execute("SELECT id, checksum FROM media WHERE path = ?", (relative_path.as_posix(),)).fetchone()
+        if not row:
+            return
+        changes: dict[str, Any] = {}
+        try:
+            edited = {value for value in json.loads(edited_fields) if isinstance(value, str)}
+        except (TypeError, ValueError):
+            edited = set()
+        provider_match = bool(metadata_provider and metadata_provider.strip() and metadata_provider != "manual")
+        for key, value in (("title", title), ("artist", artist), ("album", album), ("language", language), ("genre", genre), ("description", description), ("release_date", release_date), ("external_id", external_id)):
+            if key in edited or (provider_match and value and value.strip()):
+                changes[key] = value.strip() or None if value else None
+        if media_type in {"movie", "show"} and media_kind(Path(safe_name)) == "movie":
+            changes["media_type"] = media_type
+        changes["metadata_provider"] = metadata_provider.strip() if metadata_provider and metadata_provider.strip() else "manual"
+        if provider_match:
+            changes["metadata_checked_at"] = datetime.now(timezone.utc).isoformat()
+        artwork_bytes = artwork.file.read(15 * 1024 * 1024 + 1) if artwork else b""
+        if artwork_bytes:
+            if len(artwork_bytes) > 15 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="Artwork upload exceeds 15 MB")
+            art_path, dominant_color = persist_artwork_bytes(artwork_bytes, row["checksum"])
+            if art_path:
+                changes["artwork_path"] = art_path
+                changes["dominant_color"] = dominant_color
+        elif artwork_url:
+            art_path, dominant_color = persist_artwork(artwork_url, row["checksum"])
+            if art_path:
+                changes["artwork_path"] = art_path
+                changes["dominant_color"] = dominant_color
+        if changes:
+            db.execute(f"UPDATE media SET {', '.join(f'{key} = ?' for key in changes)} WHERE id = ?", (*changes.values(), row["id"]))
+            db.commit()
+
+
 @app.post("/api/upload")
 def upload(
     file: UploadFile = File(...),
@@ -1346,40 +1401,24 @@ def upload(
                 raise HTTPException(status_code=413, detail="Upload exceeds storage limit")
             output.write(chunk)
     scan_library(enrich_external=not metadata_confirmed and not drive_upload)
-    if metadata_confirmed:
-        with connection() as db:
-            row = db.execute("SELECT id, checksum FROM media WHERE path = ?", (relative_path.as_posix(),)).fetchone()
-            if row:
-                changes: dict[str, Any] = {}
-                try:
-                    edited = {value for value in json.loads(edited_fields) if isinstance(value, str)}
-                except (TypeError, ValueError):
-                    edited = set()
-                provider_match = bool(metadata_provider and metadata_provider.strip() and metadata_provider != "manual")
-                for key, value in (("title", title), ("artist", artist), ("album", album), ("language", language), ("genre", genre), ("description", description), ("release_date", release_date), ("external_id", external_id)):
-                    if key in edited or (provider_match and value and value.strip()):
-                        changes[key] = value.strip() or None if value else None
-                if media_type in {"movie", "show"} and media_kind(Path(safe_name)) == "movie":
-                    changes["media_type"] = media_type
-                changes["metadata_provider"] = metadata_provider.strip() if metadata_provider and metadata_provider.strip() else "manual"
-                if provider_match:
-                    changes["metadata_checked_at"] = datetime.now(timezone.utc).isoformat()
-                artwork_bytes = artwork.file.read(15 * 1024 * 1024 + 1) if artwork else b""
-                if artwork_bytes:
-                    if len(artwork_bytes) > 15 * 1024 * 1024:
-                        raise HTTPException(status_code=413, detail="Artwork upload exceeds 15 MB")
-                    art_path, dominant_color = persist_artwork_bytes(artwork_bytes, row["checksum"])
-                    if art_path:
-                        changes["artwork_path"] = art_path
-                        changes["dominant_color"] = dominant_color
-                elif artwork_url:
-                    art_path, dominant_color = persist_artwork(artwork_url, row["checksum"])
-                    if art_path:
-                        changes["artwork_path"] = art_path
-                        changes["dominant_color"] = dominant_color
-                if changes:
-                    db.execute(f"UPDATE media SET {', '.join(f'{key} = ?' for key in changes)} WHERE id = ?", (*changes.values(), row["id"]))
-                    db.commit()
+    if metadata_confirmed and not drive_upload:
+        _apply_confirmed_metadata(
+            relative_path,
+            safe_name,
+            title=title,
+            artist=artist,
+            album=album,
+            language=language,
+            genre=genre,
+            description=description,
+            release_date=release_date,
+            media_type=media_type,
+            external_id=external_id,
+            metadata_provider=metadata_provider,
+            edited_fields=edited_fields,
+            artwork=artwork,
+            artwork_url=artwork_url,
+        )
     if drive_upload:
         with connection() as db:
             db.execute("UPDATE media SET kind = 'file', media_type = 'file' WHERE path = ?", (relative_path.as_posix(),))
@@ -1490,6 +1529,20 @@ def _move_upload_file(source: Path, destination: Path) -> None:
 def complete_upload(
     upload_id: str,
     drive_upload: bool = Query(default=False),
+    artwork: UploadFile | None = File(default=None),
+    metadata_confirmed: bool = Form(default=False),
+    title: str | None = Form(default=None),
+    artist: str | None = Form(default=None),
+    album: str | None = Form(default=None),
+    language: str | None = Form(default=None),
+    genre: str | None = Form(default=None),
+    description: str | None = Form(default=None),
+    release_date: str | None = Form(default=None),
+    media_type: str | None = Form(default=None),
+    external_id: str | None = Form(default=None),
+    metadata_provider: str | None = Form(default=None),
+    edited_fields: str = Form(default="[]"),
+    artwork_url: str | None = Form(default=None),
     _: None = Depends(require_token),
 ) -> dict[str, str]:
     with UPLOAD_SESSION_LOCK:
@@ -1514,8 +1567,28 @@ def complete_upload(
             _move_upload_file(source, destination)
             db.execute("DELETE FROM upload_sessions WHERE id = ?", (upload_id,))
             db.commit()
-    scan_library(enrich_external=not (session["drive_upload"] or drive_upload))
-    if session["drive_upload"] or drive_upload:
+    is_drive = bool(session["drive_upload"] or (drive_upload is True))
+    confirmed = metadata_confirmed is True
+    scan_library(enrich_external=not is_drive and not confirmed)
+    if confirmed and not is_drive:
+        _apply_confirmed_metadata(
+            relative,
+            name,
+            title=title if isinstance(title, str) else None,
+            artist=artist if isinstance(artist, str) else None,
+            album=album if isinstance(album, str) else None,
+            language=language if isinstance(language, str) else None,
+            genre=genre if isinstance(genre, str) else None,
+            description=description if isinstance(description, str) else None,
+            release_date=release_date if isinstance(release_date, str) else None,
+            media_type=media_type if isinstance(media_type, str) else None,
+            external_id=external_id if isinstance(external_id, str) else None,
+            metadata_provider=metadata_provider if isinstance(metadata_provider, str) else None,
+            edited_fields=edited_fields if isinstance(edited_fields, str) else "[]",
+            artwork=artwork if hasattr(artwork, "file") else None,
+            artwork_url=artwork_url if isinstance(artwork_url, str) else None,
+        )
+    if is_drive:
         with connection() as db:
             db.execute("UPDATE media SET kind = 'file', media_type = 'file' WHERE path = ?", (relative.as_posix(),))
             db.commit()

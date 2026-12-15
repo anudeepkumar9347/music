@@ -121,9 +121,14 @@ export function UploadQueueDrawer() {
                 />
               </div>
               <span className="w-16 text-right font-mono-tabular text-[10px] capitalize text-[#71717A]">
-                {job.status === 'uploading' ? `${job.progress}%` : job.status}
+                {job.status === 'uploading' ? `${Math.floor(job.progress)}%` : job.status}
               </span>
             </div>
+            {job.status === 'failed' && job.error && (
+              <p className="mt-1.5 break-words rounded bg-[#FEE2E2]/80 px-2 py-1 text-[10px] text-[#991B1B] dark:bg-[#220B0D] dark:text-[#FCA5A5]">
+                {job.error}
+              </p>
+            )}
           </div>
         ))}
       </div>

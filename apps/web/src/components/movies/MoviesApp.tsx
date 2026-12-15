@@ -12,6 +12,7 @@ import {
   FolderInput,
   ImagePlus,
   Layers,
+  LoaderCircle,
   Play,
   Plus,
   RefreshCw,
@@ -24,10 +25,11 @@ import {
   X,
 } from 'lucide-react';
 import { useNas } from '../../context/NasContext';
-import { liveNasApi } from '../../services/nasApiClient';
-import { MovieItem, MovieMediaType, TvEpisode } from '../../types/nas';
+import { formatNasError, liveNasApi } from '../../services/nasApiClient';
+import { MediaUploadProgress, MovieItem, MovieMediaType, TvEpisode } from '../../types/nas';
 import { formatBytes, formatDuration } from '../../utils/format';
 import { extractVideoThumbnail } from '../../utils/mediaInspect';
+import { MediaUploadStatus } from '../shell/MediaUploadStatus';
 import { CinemaPlayerModal } from './CinemaPlayerModal';
 
 interface PendingMovieDraft {
@@ -47,6 +49,8 @@ interface PendingMovieDraft {
   posterUrl?: string;
   resolution: string;
   seasons?: number;
+  metadataProvider?: string;
+  externalId?: string;
 }
 
 interface MovieCatalogMatch {
@@ -59,6 +63,8 @@ interface MovieCatalogMatch {
   posterUrl?: string;
   resolution?: string;
   seasons?: number;
+  metadataProvider?: string;
+  externalId?: string;
 }
 
 function PosterArt({
@@ -139,10 +145,15 @@ export function MoviesApp() {
   const [uploadDrafts, setUploadDrafts] = useState<PendingMovieDraft[] | null>(null);
   const [activeDraftIdx, setActiveDraftIdx] = useState(0);
   const [catalogMatches, setCatalogMatches] = useState<MovieCatalogMatch[]>([]);
+  const [isLookingUp, setIsLookingUp] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<MediaUploadProgress | null>(null);
+  const [uploadError, setUploadError] = useState<{ code: string; message: string } | null>(null);
 
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const posterInputRef = useRef<HTMLInputElement | null>(null);
   const detailPosterInputRef = useRef<HTMLInputElement | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
 
   const liveDetailMovie = useMemo(
     () => (detailMovieId ? movies.find((m) => m.id === detailMovieId) || null : null),
@@ -282,6 +293,18 @@ export function MoviesApp() {
     setUploadDrafts(drafts);
     setActiveDraftIdx(0);
     setCatalogMatches([]);
+    setUploadError(null);
+    setUploadProgress(null);
+  };
+
+  const closeUploadModal = (draftsToRevoke: PendingMovieDraft[] | null = uploadDrafts) => {
+    draftsToRevoke?.forEach((draft) => {
+      if (draft.videoUrl?.startsWith('blob:')) URL.revokeObjectURL(draft.videoUrl);
+    });
+    setUploadDrafts(null);
+    setCatalogMatches([]);
+    setUploadError(null);
+    setUploadProgress(null);
   };
 
   const activeDraft = uploadDrafts ? uploadDrafts[activeDraftIdx] : null;
@@ -309,8 +332,17 @@ export function MoviesApp() {
   };
 
   const handleLookupCatalog = async (draft: PendingMovieDraft) => {
+    setIsLookingUp(true);
     try {
-      const metadata = await liveNasApi.lookupMetadata(connection, draft.fileName, 'movie');
+      const initialTitle = draft.fileName.replace(/\.[^/.]+$/, '').replace(/[._-]+/g, ' ').trim();
+      const editedTitle = draft.title.trim();
+      const fileYear = draft.fileName.match(/\b(19\d{2}|20\d{2})\b/)?.[1];
+      const ext = draft.fileName.match(/(\.[^/.]+)$/)?.[1] || '.mp4';
+      const queryName =
+        editedTitle && editedTitle !== initialTitle
+          ? `${editedTitle}${fileYear && !/\b(19\d{2}|20\d{2})\b/.test(editedTitle) ? ` (${fileYear})` : ''}${ext}`
+          : draft.fileName;
+      const metadata = await liveNasApi.lookupMetadata(connection, queryName, 'movie');
       if (metadata.matched !== true) {
         setCatalogMatches([]);
         pushToast({ tone: 'info', title: 'No metadata match found' });
@@ -324,14 +356,55 @@ export function MoviesApp() {
         releaseDate: typeof metadata.release_date === 'string' ? metadata.release_date : '',
         synopsis: typeof metadata.description === 'string' ? metadata.description : '',
         posterUrl: typeof metadata.artwork_url === 'string' ? metadata.artwork_url : undefined,
+        metadataProvider: typeof metadata.metadata_provider === 'string' ? metadata.metadata_provider : undefined,
+        externalId: typeof metadata.external_id === 'string' ? metadata.external_id : undefined,
       }]);
     } catch (error) {
+      const formatted = formatNasError(error);
       pushToast({
         tone: 'error',
-        title: 'Metadata lookup failed',
-        description: error instanceof Error ? error.message : 'The NAS API could not look up metadata.',
+        title: `Metadata lookup failed (${formatted.code})`,
+        description: formatted.message,
       });
+    } finally {
+      setIsLookingUp(false);
     }
+  };
+
+  const handleSubmitUploads = async () => {
+    if (!uploadDrafts || isUploading) return;
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    setIsUploading(true);
+    setUploadError(null);
+    setUploadProgress({
+      fileIndex: 0,
+      totalFiles: uploadDrafts.length,
+      fileName: uploadDrafts[0].fileName,
+      phase: 'preparing',
+      bytesUploaded: 0,
+      totalBytes: uploadDrafts[0].size,
+      percent: 0,
+    });
+    const result = await addMovies(uploadDrafts, {
+      signal: controller.signal,
+      onProgress: (progress) => setUploadProgress(progress),
+    });
+    uploadAbortRef.current = null;
+    setIsUploading(false);
+    if (result.ok) {
+      closeUploadModal(uploadDrafts);
+      return;
+    }
+    if (result.uploadedCount > 0) {
+      uploadDrafts.slice(0, result.uploadedCount).forEach((draft) => {
+        if (draft.videoUrl?.startsWith('blob:')) URL.revokeObjectURL(draft.videoUrl);
+      });
+      setUploadDrafts((prev) => (prev ? prev.slice(result.uploadedCount) : null));
+      setActiveDraftIdx(0);
+    }
+    setUploadProgress(null);
+    setUploadError(result.error ?? { code: 'ERR_UPLOAD', message: 'Upload could not be completed.' });
   };
 
   // Helper to get distinct seasons for current detail TV show
@@ -1318,7 +1391,9 @@ export function MoviesApp() {
       {uploadDrafts && activeDraft && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs"
-          onClick={() => setUploadDrafts(null)}
+          onClick={() => {
+            if (!isUploading) closeUploadModal();
+          }}
         >
           <div
             onClick={(e) => e.stopPropagation()}
@@ -1335,8 +1410,9 @@ export function MoviesApp() {
               </div>
               <button
                 type="button"
-                onClick={() => setUploadDrafts(null)}
-                className="rounded p-1 text-[#71717A] hover:bg-[#EAEAEA] dark:hover:bg-[#141418]"
+                disabled={isUploading}
+                onClick={() => closeUploadModal()}
+                className="rounded p-1 text-[#71717A] hover:bg-[#EAEAEA] disabled:opacity-40 dark:hover:bg-[#141418]"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1371,11 +1447,12 @@ export function MoviesApp() {
                     </span>
                     <button
                       type="button"
+                      disabled={isLookingUp || isUploading}
                       onClick={() => void handleLookupCatalog(activeDraft)}
-                      className="inline-flex items-center gap-1 rounded-md border border-[#E4E4E7] bg-white px-2 py-1 text-[11px] font-medium text-[#18181B] hover:bg-[#F4F4F5] dark:border-[#26262E] dark:bg-[#141418] dark:text-[#F4F4F5]"
+                      className="inline-flex items-center gap-1 rounded-md border border-[#E4E4E7] bg-white px-2 py-1 text-[11px] font-medium text-[#18181B] hover:bg-[#F4F4F5] disabled:opacity-50 dark:border-[#26262E] dark:bg-[#141418] dark:text-[#F4F4F5]"
                     >
-                      <Sparkles className="h-3 w-3" />
-                      Lookup
+                      {isLookingUp ? <LoaderCircle className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3" />}
+                      {isLookingUp ? 'Looking up…' : 'Lookup'}
                     </button>
                   </div>
                   <div className="space-y-1.5">
@@ -1384,10 +1461,11 @@ export function MoviesApp() {
                         Search the NAS metadata provider to find a match.
                       </p>
                     )}
-                    {catalogMatches.map((sug) => (
+                    {catalogMatches.map((sug, idx) => (
                       <button
-                        key={sug.title}
+                        key={`${sug.externalId || sug.title}-${idx}`}
                         type="button"
+                        disabled={isUploading}
                         onClick={() =>
                           updateActiveDraft({
                             title: sug.title,
@@ -1399,9 +1477,11 @@ export function MoviesApp() {
                             posterUrl: sug.posterUrl,
                             resolution: sug.resolution,
                             seasons: sug.seasons,
+                            metadataProvider: sug.metadataProvider,
+                            externalId: sug.externalId,
                           })
                         }
-                        className="block w-full rounded-lg border border-[#E4E4E7] bg-white p-2 text-left hover:border-[#18181B] dark:border-[#202026] dark:bg-[#0D0D10] dark:hover:border-[#F4F4F5]"
+                        className="block w-full rounded-lg border border-[#E4E4E7] bg-white p-2 text-left hover:border-[#18181B] disabled:opacity-50 dark:border-[#202026] dark:bg-[#0D0D10] dark:hover:border-[#F4F4F5]"
                       >
                         <p className="truncate text-xs font-semibold text-[#18181B] dark:text-[#F4F4F5]">{sug.title}</p>
                         <p className="truncate text-[11px] text-[#71717A]">
@@ -1523,22 +1603,40 @@ export function MoviesApp() {
               </div>
             </div>
 
+            <MediaUploadStatus uploading={isUploading} progress={uploadProgress} error={uploadError} />
+
             <div className="flex items-center justify-end gap-2 border-t border-[#E4E4E7] bg-[#FAFAFA] px-5 py-3 dark:border-[#202026] dark:bg-[#08080A]">
               <button
                 type="button"
-                onClick={() => setUploadDrafts(null)}
-                className="rounded-lg border border-[#E4E4E7] px-3.5 py-1.5 text-xs font-medium text-[#52525B] dark:border-[#202026] dark:text-[#A1A1AA]"
+                onClick={() => {
+                  if (isUploading) {
+                    uploadAbortRef.current?.abort();
+                  } else {
+                    closeUploadModal();
+                  }
+                }}
+                className="rounded-lg border border-[#E4E4E7] px-3.5 py-1.5 text-xs font-medium text-[#52525B] hover:bg-[#F4F4F5] dark:border-[#202026] dark:text-[#A1A1AA] dark:hover:bg-[#141418]"
               >
-                Cancel
+                {isUploading ? 'Cancel Upload' : 'Cancel'}
               </button>
               <button
                 type="button"
-                onClick={async () => {
-                  if (await addMovies(uploadDrafts)) setUploadDrafts(null);
-                }}
-                className="rounded-lg bg-[#18181B] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#27272A] dark:bg-[#F4F4F5] dark:text-black dark:hover:bg-[#E4E4E7]"
+                disabled={isUploading}
+                onClick={() => void handleSubmitUploads()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#18181B] px-4 py-1.5 text-xs font-semibold text-white hover:bg-[#27272A] disabled:cursor-not-allowed disabled:opacity-60 dark:bg-[#F4F4F5] dark:text-black dark:hover:bg-[#E4E4E7]"
               >
-                Save {uploadDrafts.length} {uploadDrafts.length === 1 ? 'Title' : 'Titles'} to NAS
+                {isUploading ? (
+                  <>
+                    <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                    {uploadProgress?.phase === 'finalizing'
+                      ? 'Finalizing…'
+                      : `Uploading ${Math.floor(uploadProgress?.percent ?? 0)}%`}
+                  </>
+                ) : (
+                  <>
+                    Save {uploadDrafts.length} {uploadDrafts.length === 1 ? 'Title' : 'Titles'} to NAS
+                  </>
+                )}
               </button>
             </div>
           </div>

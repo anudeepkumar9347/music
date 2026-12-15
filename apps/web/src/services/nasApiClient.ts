@@ -108,17 +108,66 @@ export interface UploadMetadata {
   description?: string;
   release_date?: string;
   media_type?: 'movie' | 'show';
+  external_id?: string;
+  metadata_provider?: string;
+  edited_fields?: string[];
   artwork_url?: string;
 }
 
-class ApiResponseError extends Error {
+export interface ChunkedUploadProgress {
+  percent: number;
+  bytesUploaded: number;
+  totalBytes: number;
+  phase: 'preparing' | 'uploading' | 'finalizing';
+  chunkIndex: number;
+  totalChunks: number;
+  speedBytesPerSec: number;
+}
+
+function errorCodeForStatus(status: number): string {
+  switch (status) {
+    case 400:
+      return 'ERR_BAD_REQUEST';
+    case 401:
+      return 'ERR_UNAUTHORIZED';
+    case 403:
+      return 'ERR_FORBIDDEN';
+    case 404:
+      return 'ERR_NOT_FOUND';
+    case 409:
+      return 'ERR_CONFLICT';
+    case 413:
+      return 'ERR_TOO_LARGE';
+    case 429:
+      return 'ERR_RATE_LIMITED';
+    default:
+      return status >= 500 ? `HTTP_${status}` : `ERR_HTTP_${status}`;
+  }
+}
+
+export class ApiResponseError extends Error {
   constructor(
     message: string,
-    readonly status: number
+    readonly status: number,
+    readonly code: string = status > 0 ? errorCodeForStatus(status) : 'ERR_NETWORK',
+    readonly detail: string = message
   ) {
     super(message);
     this.name = 'ApiResponseError';
   }
+}
+
+export function formatNasError(error: unknown): { code: string; message: string } {
+  if (error instanceof ApiResponseError) {
+    return { code: error.code, message: error.detail || error.message };
+  }
+  if (error instanceof Error) {
+    if (error.name === 'AbortError') {
+      return { code: 'ERR_TIMEOUT', message: 'Request timed out while waiting for the NAS.' };
+    }
+    return { code: 'ERR_CLIENT', message: error.message };
+  }
+  return { code: 'ERR_UNKNOWN', message: 'An unexpected error occurred.' };
 }
 
 export function readOfflineCache(): LiveCacheSnapshot | null {
@@ -160,12 +209,18 @@ export async function nasFetch<T>(
 
   for (let attempt = 0; attempt <= retries; attempt++) {
     const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
     const abortFromCaller = () => controller.abort();
     signal?.addEventListener('abort', abortFromCaller, { once: true });
 
     try {
-      if (signal?.aborted) throw new Error('NAS request was cancelled.');
+      if (signal?.aborted) {
+        throw new ApiResponseError('Request was cancelled.', 0, 'ERR_CANCELLED', 'Request was cancelled.');
+      }
       const headers: Record<string, string> = {
         Authorization: `Bearer ${config.accessToken}`,
         Accept: 'application/json',
@@ -187,21 +242,62 @@ export async function nasFetch<T>(
 
       if (!response.ok) {
         let detail = `HTTP ${response.status}`;
-        try {
-          const errorBody = (await response.json()) as { detail?: unknown };
-          if (typeof errorBody.detail === 'string') detail = errorBody.detail;
-        } catch {
-          // Use the HTTP status when the server does not return JSON.
+        const contentType = response.headers.get('content-type') || '';
+        if (contentType.includes('application/json')) {
+          try {
+            const errorBody = (await response.json()) as { detail?: unknown };
+            if (typeof errorBody.detail === 'string') detail = errorBody.detail;
+          } catch {
+            detail = `HTTP ${response.status} (invalid JSON error body)`;
+          }
+        } else {
+          try {
+            const text = (await response.text()).trim();
+            if (text && !text.startsWith('<')) detail = text.slice(0, 200);
+            else if (response.status >= 500) detail = `Proxy/server returned HTTP ${response.status}`;
+          } catch {
+            // Keep HTTP status fallback.
+          }
         }
-        throw new ApiResponseError(`NAS API ${method} ${path} failed: ${detail}`, response.status);
+        const code = errorCodeForStatus(response.status);
+        throw new ApiResponseError(`[${code}] ${method} ${path} failed (${response.status}): ${detail}`, response.status, code, detail);
       }
 
       if (response.status === 204) return undefined as T;
-      return (await response.json()) as T;
+      try {
+        return (await response.json()) as T;
+      } catch {
+        throw new ApiResponseError(
+          `NAS API ${method} ${path} returned an invalid non-JSON response.`,
+          response.status,
+          'ERR_INVALID_RESPONSE',
+          'Server returned an invalid non-JSON response.'
+        );
+      }
     } catch (error) {
-      lastError = error instanceof Error ? error : new Error('Network error');
-      if (signal?.aborted) throw lastError;
-      if (error instanceof ApiResponseError && error.status < 500) throw error;
+      if (signal?.aborted) {
+        lastError = new ApiResponseError('Request was cancelled.', 0, 'ERR_CANCELLED', 'Upload or request was cancelled.');
+        throw lastError;
+      }
+      if (timedOut || (error instanceof Error && error.name === 'AbortError')) {
+        lastError = new ApiResponseError(
+          `Request timed out after ${Math.round(timeoutMs / 1000)}s.`,
+          0,
+          'ERR_TIMEOUT',
+          `Connection timed out after ${Math.round(timeoutMs / 1000)}s waiting for NAS response.`
+        );
+      } else if (error instanceof ApiResponseError) {
+        lastError = error;
+        if (error.status > 0 && error.status < 500) throw error;
+      } else {
+        const rawMsg = error instanceof Error ? error.message : 'Network error';
+        lastError = new ApiResponseError(
+          `Network error reaching NAS (${rawMsg}).`,
+          0,
+          'ERR_NETWORK',
+          `Network connection failed (${rawMsg}). Check NAS URL, Tailscale/VPN, or proxy limits.`
+        );
+      }
       if (attempt < retries) {
         await new Promise((resolve) => window.setTimeout(resolve, 350 * 2 ** attempt));
       }
@@ -349,66 +445,202 @@ function rangeHours(range: TimeRange): number {
   return Number.parseInt(range, 10);
 }
 
-function appendArtwork(form: FormData, artworkUrl: string | undefined) {
+async function appendArtwork(form: FormData, artworkUrl: string | undefined) {
   if (!artworkUrl) return;
   if (artworkUrl.startsWith('data:')) {
     const match = artworkUrl.match(/^data:([^;,]+);base64,(.+)$/);
-    if (!match) throw new Error('Artwork data is not a valid base64 image.');
+    if (!match) {
+      throw new ApiResponseError('Artwork data is not a valid base64 image.', 0, 'ERR_BAD_ARTWORK', 'Artwork data is not a valid base64 image.');
+    }
     const bytes = Uint8Array.from(atob(match[2]), (char) => char.charCodeAt(0));
     form.append('artwork', new Blob([bytes], { type: match[1] }), 'artwork');
+  } else if (artworkUrl.startsWith('blob:')) {
+    try {
+      const response = await fetch(artworkUrl);
+      const blob = await response.blob();
+      if (blob.size > 0) form.append('artwork', blob, 'artwork');
+    } catch {
+      // Skip local blob artwork if it was already revoked.
+    }
   } else if (/^https?:\/\//i.test(artworkUrl)) {
     form.append('artwork_url', artworkUrl);
   }
 }
 
-function postFile(
+const UPLOAD_CHUNK_SIZE = 4 * 1024 * 1024;
+const UPLOAD_CHUNK_TIMEOUT_MS = 60_000;
+const UPLOAD_COMPLETE_TIMEOUT_MS = 300_000;
+
+async function uploadChunked(
   config: ConnectionConfig,
   file: File,
   folderId: string | null,
-  onProgress: (percent: number) => void,
-  metadata?: UploadMetadata
-): Promise<{ status: string; name: string }> {
-  const url = new URL(apiUrl(config, '/api/upload'), window.location.origin);
-  if (folderId) url.searchParams.set('folder_id', String(numericId(folderId, 'folder')));
-  const form = new FormData();
-  form.append('file', file, file.name);
-  if (metadata) {
-    const editedFields = Object.keys(metadata).filter((key) => key !== 'artwork_url');
-    form.append('metadata_confirmed', 'true');
-    form.append('metadata_provider', 'manual');
-    form.append('edited_fields', JSON.stringify(editedFields));
-    for (const [key, value] of Object.entries(metadata)) {
-      if (key !== 'artwork_url' && value !== undefined) form.append(key, value);
-    }
-    appendArtwork(form, metadata.artwork_url);
+  onProgress: (percent: number, info?: ChunkedUploadProgress) => void,
+  options: {
+    driveUpload: boolean;
+    uploadId?: string;
+    signal?: AbortSignal;
+    onUploadId?: (uploadId: string) => void;
+    metadata?: UploadMetadata;
+  }
+): Promise<{ status: string; name: string; uploadId: string }> {
+  const totalChunks = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_SIZE));
+  const startedAt = performance.now();
+  let uploadId = options.uploadId;
+  let offset = 0;
+
+  onProgress(0, {
+    percent: 0,
+    bytesUploaded: 0,
+    totalBytes: file.size,
+    phase: 'preparing',
+    chunkIndex: 0,
+    totalChunks,
+    speedBytesPerSec: 0,
+  });
+
+  if (uploadId) {
+    const state = await nasFetch<{ received: number }>(config, `/api/uploads/${encodeURIComponent(uploadId)}`, {
+      signal: options.signal,
+      timeoutMs: 15_000,
+    });
+    offset = state.received;
+  } else {
+    const query = new URLSearchParams({ name: file.name, total: String(file.size) });
+    if (folderId) query.set('folder_id', String(numericId(folderId, 'folder')));
+    query.set('drive_upload', options.driveUpload ? 'true' : 'false');
+    const session = await nasFetch<{ id: string; received: number }>(
+      config,
+      `/api/uploads?${query.toString()}`,
+      { method: 'POST', signal: options.signal, timeoutMs: 15_000 }
+    );
+    uploadId = session.id;
+    offset = session.received;
+    options.onUploadId?.(uploadId);
   }
 
-  return new Promise((resolve, reject) => {
-    const request = new XMLHttpRequest();
-    request.open('POST', url.toString());
-    request.setRequestHeader('Authorization', `Bearer ${config.accessToken}`);
-    request.upload.onprogress = (event) => {
-      if (event.lengthComputable) onProgress(Math.min(100, (event.loaded / event.total) * 100));
-    };
-    request.onerror = () => reject(new Error('Network error while uploading.'));
-    request.onabort = () => reject(new Error('Upload was cancelled.'));
-    request.onload = () => {
-      let response: { status?: string; name?: string; detail?: string };
-      try {
-        response = JSON.parse(request.responseText) as typeof response;
-      } catch {
-        reject(new Error(`Upload failed (HTTP ${request.status}); the server returned an invalid response.`));
-        return;
+  const initialOffset = offset;
+  let chunkIndex = Math.floor(offset / UPLOAD_CHUNK_SIZE);
+
+  try {
+    while (offset < file.size) {
+      if (options.signal?.aborted) {
+        throw new ApiResponseError('Upload was cancelled.', 0, 'ERR_CANCELLED', 'Upload was cancelled.');
       }
-      if (request.status < 200 || request.status >= 300) {
-        reject(new Error(response.detail || `Upload failed (HTTP ${request.status}).`));
-        return;
+      chunkIndex += 1;
+      const end = Math.min(file.size, offset + UPLOAD_CHUNK_SIZE);
+      let chunkSent = false;
+
+      for (let attempt = 0; attempt < 3 && !chunkSent; attempt++) {
+        try {
+          if (attempt > 0) {
+            const state = await nasFetch<{ received: number }>(config, `/api/uploads/${encodeURIComponent(uploadId)}`, {
+              signal: options.signal,
+              timeoutMs: 15_000,
+            });
+            offset = state.received;
+            if (offset >= end) {
+              chunkSent = true;
+              break;
+            }
+          }
+          const sliceEnd = Math.min(file.size, offset + UPLOAD_CHUNK_SIZE);
+          const form = new FormData();
+          form.append('chunk', file.slice(offset, sliceEnd, file.name), file.name);
+          const result = await nasFetch<{ received: number }>(
+            config,
+            `/api/uploads/${encodeURIComponent(uploadId)}?offset=${offset}`,
+            { method: 'PATCH', body: form, signal: options.signal, timeoutMs: UPLOAD_CHUNK_TIMEOUT_MS }
+          );
+          offset = result.received;
+          chunkSent = true;
+        } catch (error) {
+          if (options.signal?.aborted) {
+            throw new ApiResponseError('Upload was cancelled.', 0, 'ERR_CANCELLED', 'Upload was cancelled.');
+          }
+          const isRetryable =
+            error instanceof ApiResponseError
+              ? error.status === 0 || error.status >= 500 || error.status === 429
+              : true;
+          if (!isRetryable || attempt === 2) {
+            if (error instanceof ApiResponseError) {
+              throw new ApiResponseError(
+                `${error.message} (chunk ${chunkIndex}/${totalChunks})`,
+                error.status,
+                error.code,
+                `${error.detail} (failed at chunk ${chunkIndex} of ${totalChunks})`
+              );
+            }
+            throw error;
+          }
+          await new Promise((resolve) => window.setTimeout(resolve, 600 * (attempt + 1)));
+        }
       }
-      onProgress(100);
-      resolve({ status: response.status || 'indexed', name: response.name || file.name });
-    };
-    request.send(form);
-  });
+
+      const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
+      const speedBytesPerSec = Math.max(0, (offset - initialOffset) / elapsedSec);
+      const percent = file.size > 0 ? Math.min(100, (offset / file.size) * 100) : 100;
+      onProgress(percent, {
+        percent,
+        bytesUploaded: offset,
+        totalBytes: file.size,
+        phase: 'uploading',
+        chunkIndex: Math.min(chunkIndex, totalChunks),
+        totalChunks,
+        speedBytesPerSec,
+      });
+    }
+
+    onProgress(100, {
+      percent: 100,
+      bytesUploaded: file.size,
+      totalBytes: file.size,
+      phase: 'finalizing',
+      chunkIndex: totalChunks,
+      totalChunks,
+      speedBytesPerSec: 0,
+    });
+
+    let completeBody: FormData | undefined;
+    if (!options.driveUpload && options.metadata) {
+      const metadata = options.metadata;
+      const form = new FormData();
+      const editedFields =
+        metadata.edited_fields ??
+        Object.keys(metadata).filter(
+          (key) => !['artwork_url', 'external_id', 'metadata_provider', 'edited_fields'].includes(key)
+        );
+      form.append('metadata_confirmed', 'true');
+      form.append('metadata_provider', metadata.metadata_provider?.trim() || 'manual');
+      form.append('edited_fields', JSON.stringify(editedFields));
+      for (const [key, value] of Object.entries(metadata)) {
+        if (key !== 'artwork_url' && key !== 'edited_fields' && key !== 'metadata_provider' && typeof value === 'string') {
+          form.append(key, value);
+        }
+      }
+      await appendArtwork(form, metadata.artwork_url);
+      completeBody = form;
+    }
+
+    const completed = await nasFetch<{ status: string; name: string }>(
+      config,
+      `/api/uploads/${encodeURIComponent(uploadId)}/complete?drive_upload=${options.driveUpload ? 'true' : 'false'}`,
+      {
+        method: 'POST',
+        body: completeBody,
+        signal: options.signal,
+        timeoutMs: UPLOAD_COMPLETE_TIMEOUT_MS,
+      }
+    );
+    return { ...completed, uploadId };
+  } catch (error) {
+    if (options.signal?.aborted && uploadId) {
+      void nasFetch(config, `/api/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE', timeoutMs: 5000 }).catch(
+        () => {}
+      );
+    }
+    throw error;
+  }
 }
 
 async function getSystemData(config: ConnectionConfig, range: TimeRange) {
@@ -725,67 +957,39 @@ export const liveNasApi = {
     return nasFetch<Record<string, unknown>>(config, `/api/metadata/lookup?${query.toString()}`);
   },
 
-  uploadFile: async (
+  uploadFile: (
     config: ConnectionConfig,
     file: File,
     folderId: string | null,
-    onProgress: (percent: number) => void,
+    onProgress: (percent: number, info?: ChunkedUploadProgress) => void,
     options: {
       uploadId?: string;
       signal?: AbortSignal;
       onUploadId?: (uploadId: string) => void;
     } = {}
-  ): Promise<{ status: string; name: string; uploadId: string }> => {
-    let uploadId = options.uploadId;
-    let offset = 0;
-    if (uploadId) {
-      const state = await nasFetch<{ received: number }>(config, `/api/uploads/${encodeURIComponent(uploadId)}`, {
-        signal: options.signal,
-      });
-      offset = state.received;
-    } else {
-      const query = new URLSearchParams({ name: file.name, total: String(file.size) });
-      if (folderId) query.set('folder_id', String(numericId(folderId, 'folder')));
-      query.set('drive_upload', 'true');
-      const session = await nasFetch<{ id: string; received: number }>(
-        config,
-        `/api/uploads?${query.toString()}`,
-        { method: 'POST', signal: options.signal }
-      );
-      uploadId = session.id;
-      offset = session.received;
-      options.onUploadId?.(uploadId);
-    }
-
-    const chunkSize = 4 * 1024 * 1024;
-    while (offset < file.size) {
-      if (options.signal?.aborted) throw new Error('Upload was cancelled.');
-      const end = Math.min(file.size, offset + chunkSize);
-      const form = new FormData();
-      form.append('chunk', file.slice(offset, end, file.name), file.name);
-      const result = await nasFetch<{ received: number }>(
-        config,
-        `/api/uploads/${encodeURIComponent(uploadId)}?offset=${offset}`,
-        { method: 'PATCH', body: form, signal: options.signal, timeoutMs: 30000 }
-      );
-      offset = result.received;
-      onProgress(Math.min(100, (offset / file.size) * 100));
-    }
-
-    const completed = await nasFetch<{ status: string; name: string }>(
-      config,
-      `/api/uploads/${encodeURIComponent(uploadId)}/complete?drive_upload=true`,
-      { method: 'POST', signal: options.signal, timeoutMs: 30000 }
-    );
-    return { ...completed, uploadId };
-  },
+  ): Promise<{ status: string; name: string; uploadId: string }> =>
+    uploadChunked(config, file, folderId, onProgress, {
+      driveUpload: true,
+      uploadId: options.uploadId,
+      signal: options.signal,
+      onUploadId: options.onUploadId,
+    }),
 
   uploadMedia: (
     config: ConnectionConfig,
     file: File,
     metadata: UploadMetadata,
-    onProgress: (percent: number) => void
-  ): Promise<{ status: string; name: string }> => postFile(config, file, null, onProgress, metadata),
+    onProgress: (percent: number, info?: ChunkedUploadProgress) => void,
+    options: {
+      folderId?: string | null;
+      signal?: AbortSignal;
+    } = {}
+  ): Promise<{ status: string; name: string; uploadId: string }> =>
+    uploadChunked(config, file, options.folderId ?? null, onProgress, {
+      driveUpload: false,
+      metadata,
+      signal: options.signal,
+    }),
 
   cancelUpload: (config: ConnectionConfig, uploadId: string) =>
     nasFetch(config, `/api/uploads/${encodeURIComponent(uploadId)}`, { method: 'DELETE' }),

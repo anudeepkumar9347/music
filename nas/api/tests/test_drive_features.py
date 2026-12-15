@@ -203,6 +203,42 @@ class DriveFeatureTests(unittest.TestCase):
         self.assertEqual(main.library(kind="file", _=None), [])
         self.assertEqual([item["name"] for item in main.library(kind="movie", _=None)], ["film.mp4"])
 
+    def test_resumable_movie_upload_persists_confirmed_metadata(self):
+        payload = b"movie bytes"
+        session = main.create_upload("A Silent Voice (2016).mkv", len(payload), None, False, None)
+        main.append_upload(
+            session["id"],
+            offset=0,
+            chunk=UploadFile(filename="chunk.bin", file=io.BytesIO(payload)),
+            _=None,
+        )
+
+        result = main.complete_upload(
+            session["id"],
+            drive_upload=False,
+            metadata_confirmed=True,
+            title="A Silent Voice: The Movie",
+            language="Japanese",
+            genre="Animation, Drama",
+            description="A redemption story.",
+            release_date="2016-09-17",
+            media_type="movie",
+            external_id="omdb:tt5323662",
+            metadata_provider="omdb",
+            edited_fields='["title","language","genre"]',
+            _=None,
+        )
+
+        self.assertEqual(result["status"], "indexed")
+        movies = main.library(kind="movie", _=None)
+        self.assertEqual(len(movies), 1)
+        self.assertEqual(movies[0]["title"], "A Silent Voice: The Movie")
+        self.assertEqual(movies[0]["language"], "Japanese")
+        self.assertEqual(movies[0]["genre"], "Animation, Drama")
+        self.assertEqual(movies[0]["release_date"], "2016-09-17")
+        self.assertEqual(movies[0]["external_id"], "omdb:tt5323662")
+        self.assertEqual(movies[0]["metadata_provider"], "omdb")
+
     def test_image_thumbnail_is_resized_and_cached(self):
         if main.Image is None:
             self.skipTest("Pillow is not installed")

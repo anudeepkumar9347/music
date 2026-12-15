@@ -3,7 +3,7 @@ import {
   DEFAULT_ALERT_THRESHOLDS,
   DEFAULT_DASHBOARD_PANELS,
 } from '../data/dashboardDefaults';
-import { liveNasApi, readOfflineCache, writeOfflineCache } from '../services/nasApiClient';
+import { liveNasApi, formatNasError, readOfflineCache, writeOfflineCache } from '../services/nasApiClient';
 import {
   ActiveSessionItem,
   AlertThresholds,
@@ -21,6 +21,8 @@ import {
   EqPresetId,
   FinderTagColor,
   HostSnapshot,
+  MediaUploadProgress,
+  MediaUploadResult,
   MetricPoint,
   MovieCollection,
   MovieItem,
@@ -174,8 +176,19 @@ interface NasContextValue {
   musicTracks: MusicTrack[];
   playlists: MusicPlaylist[];
   addMusicTracks: (
-    tracks: Array<Omit<MusicTrack, 'id' | 'addedAt' | 'accentSeed'> & { file: File; playlistIds?: string[] }>
-  ) => Promise<boolean>;
+    tracks: Array<
+      Omit<MusicTrack, 'id' | 'addedAt' | 'accentSeed'> & {
+        file: File;
+        playlistIds?: string[];
+        metadataProvider?: string;
+        externalId?: string;
+      }
+    >,
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (progress: MediaUploadProgress) => void;
+    }
+  ) => Promise<MediaUploadResult>;
   updateMusicTrack: (id: string, patch: Partial<MusicTrack>) => void;
   batchUpdateMusicTracks: (ids: string[], patch: Partial<MusicTrack>) => void;
   toggleLikeTrack: (id: string) => void;
@@ -213,7 +226,19 @@ interface NasContextValue {
 
   // Movies & TV Shows + Watchlist & Collections
   movies: MovieItem[];
-  addMovies: (items: Array<Omit<MovieItem, 'id' | 'addedAt' | 'accentSeed'> & { file: File }>) => Promise<boolean>;
+  addMovies: (
+    items: Array<
+      Omit<MovieItem, 'id' | 'addedAt' | 'accentSeed'> & {
+        file: File;
+        metadataProvider?: string;
+        externalId?: string;
+      }
+    >,
+    options?: {
+      signal?: AbortSignal;
+      onProgress?: (progress: MediaUploadProgress) => void;
+    }
+  ) => Promise<MediaUploadResult>;
   updateMovie: (id: string, patch: Partial<MovieItem>) => void;
   deleteMovie: (id: string) => void;
   updateWatchProgress: (movieId: string, seconds: number, episodeId?: string) => void;
@@ -536,10 +561,27 @@ export function NasProvider({ children }: { children: React.ReactNode }) {
   }, [connection, pushToast]);
 
   const reportActionError = useCallback((action: string, error: unknown) => {
-    const message = error instanceof Error ? error.message : 'The NAS API could not complete this action.';
-    setGlobalError(`${action} failed: ${message}`);
-    pushToast({ tone: 'error', title: `${action} failed`, description: message });
+    const { code, message } = formatNasError(error);
+    setGlobalError(`${action} failed [${code}]: ${message}`);
+    pushToast({ tone: 'error', title: `${action} failed (${code})`, description: message });
   }, [pushToast]);
+
+  const resolveUploadFolderId = useCallback(
+    async (folderPath: string | undefined): Promise<string | null> => {
+      const parts = (folderPath || '')
+        .replace(/\\/g, '/')
+        .split('/')
+        .map((segment) => segment.trim())
+        .filter((segment) => Boolean(segment) && segment !== '.');
+      let parentId: string | null = null;
+      for (const folderName of parts) {
+        const created = await liveNasApi.createUploadFolder(connection, parentId, folderName);
+        parentId = created.id;
+      }
+      return parentId;
+    },
+    [connection]
+  );
 
   useEffect(() => {
     void refreshLibrary();
@@ -962,16 +1004,21 @@ export function NasProvider({ children }: { children: React.ReactNode }) {
         appendAudit({ category: 'drive', action: 'Upload Completed', detail: `Uploaded ${job.relativePath}`, status: 'ok' });
         pushToast({ tone: 'success', title: `Uploaded ${job.fileName}` });
       } catch (error) {
-        const message = error instanceof Error ? error.message : 'Upload failed.';
+        const formatted = formatNasError(error);
+        const errorText = `[${formatted.code}] ${formatted.message}`;
         setUploadJobs((prev) =>
           prev.map((item) =>
             item.id === job.id && item.status !== 'paused' && item.status !== 'cancelled'
-              ? { ...item, status: 'failed', error: message }
+              ? { ...item, status: 'failed', error: errorText }
               : item
           )
         );
         if (!controller.signal.aborted) {
-          pushToast({ tone: 'error', title: `Upload failed: ${job.fileName}`, description: message });
+          pushToast({
+            tone: 'error',
+            title: `Upload failed (${formatted.code}): ${job.fileName}`,
+            description: formatted.message,
+          });
         }
       } finally {
         uploadAbortControllersRef.current.delete(job.id);
@@ -1051,20 +1098,56 @@ export function NasProvider({ children }: { children: React.ReactNode }) {
   // Music CRUD & Playlists
   const addMusicTracks = useCallback(
     async (
-      incoming: Array<Omit<MusicTrack, 'id' | 'addedAt' | 'accentSeed'> & { file: File; playlistIds?: string[] }>
-    ): Promise<boolean> => {
+      incoming: Array<
+        Omit<MusicTrack, 'id' | 'addedAt' | 'accentSeed'> & {
+          file: File;
+          playlistIds?: string[];
+          metadataProvider?: string;
+          externalId?: string;
+        }
+      >,
+      options: {
+        signal?: AbortSignal;
+        onProgress?: (progress: MediaUploadProgress) => void;
+      } = {}
+    ): Promise<MediaUploadResult> => {
+      let uploadedCount = 0;
       try {
-        for (const item of incoming) {
-          await liveNasApi.uploadMedia(connection, item.file, {
-            title: item.title,
-            artist: item.artist,
-            album: item.album,
-            language: item.language,
-            genre: item.genre,
-            description: item.description,
-            release_date: item.releaseDate,
-            artwork_url: item.artworkUrl,
-          }, () => {});
+        for (let index = 0; index < incoming.length; index++) {
+          const item = incoming[index];
+          const folderId = await resolveUploadFolderId(item.folderPath);
+          await liveNasApi.uploadMedia(
+            connection,
+            item.file,
+            {
+              title: item.title,
+              artist: item.artist,
+              album: item.album,
+              language: item.language,
+              genre: item.genre,
+              description: item.description,
+              release_date: item.releaseDate,
+              external_id: item.externalId,
+              metadata_provider: item.metadataProvider,
+              artwork_url: item.artworkUrl,
+            },
+            (percent, info) => {
+              options.onProgress?.({
+                fileIndex: index,
+                totalFiles: incoming.length,
+                fileName: item.fileName,
+                phase: info?.phase ?? 'uploading',
+                bytesUploaded: info?.bytesUploaded ?? Math.round((percent / 100) * item.file.size),
+                totalBytes: info?.totalBytes ?? item.file.size,
+                percent,
+                chunkIndex: info?.chunkIndex,
+                totalChunks: info?.totalChunks,
+                speedBytesPerSec: info?.speedBytesPerSec,
+              });
+            },
+            { folderId, signal: options.signal }
+          );
+          uploadedCount += 1;
         }
         let nextTracks = await liveNasApi.getMusicTracks(connection);
         const playlistUpdates = new Map<string, string[]>();
@@ -1090,14 +1173,25 @@ export function NasProvider({ children }: { children: React.ReactNode }) {
         setPlayer((prev) => ({ ...prev, queueIds: Array.from(new Set([...prev.queueIds, ...nextTracks.map((track) => track.id)])) }));
         appendAudit({ category: 'music', action: 'Tracks Added', detail: `Added ${incoming.length} track(s) to Music.`, status: 'ok' });
         pushToast({ tone: 'success', title: `Added ${incoming.length} ${incoming.length === 1 ? 'track' : 'tracks'} to Music` });
-        return true;
+        return { ok: true, uploadedCount };
       } catch (error) {
         await refreshLibrary();
-        reportActionError('Upload music', error);
-        return false;
+        const formatted = formatNasError(error);
+        if (formatted.code === 'ERR_CANCELLED') {
+          pushToast({ tone: 'info', title: 'Music upload cancelled' });
+        } else {
+          appendAudit({
+            category: 'music',
+            action: 'Upload Failed',
+            detail: `[${formatted.code}] ${formatted.message}`,
+            status: 'error',
+          });
+          reportActionError('Upload music', error);
+        }
+        return { ok: false, uploadedCount, error: formatted };
       }
     },
-    [connection, playlists, setPlayer, appendAudit, pushToast, refreshLibrary, reportActionError]
+    [connection, playlists, setPlayer, appendAudit, pushToast, refreshLibrary, reportActionError, resolveUploadFolderId]
   );
 
   const updateMusicTrack = useCallback(
@@ -1528,30 +1622,78 @@ export function NasProvider({ children }: { children: React.ReactNode }) {
 
   // Movies CRUD + Watch Progress & Episode Tracking
   const addMovies = useCallback(
-    async (items: Array<Omit<MovieItem, 'id' | 'addedAt' | 'accentSeed'> & { file: File }>): Promise<boolean> => {
+    async (
+      items: Array<
+        Omit<MovieItem, 'id' | 'addedAt' | 'accentSeed'> & {
+          file: File;
+          metadataProvider?: string;
+          externalId?: string;
+        }
+      >,
+      options: {
+        signal?: AbortSignal;
+        onProgress?: (progress: MediaUploadProgress) => void;
+      } = {}
+    ): Promise<MediaUploadResult> => {
+      let uploadedCount = 0;
       try {
-        for (const item of items) {
-          await liveNasApi.uploadMedia(connection, item.file, {
-            title: item.title,
-            language: item.language,
-            genre: item.genre,
-            description: item.synopsis,
-            release_date: item.releaseDate,
-            media_type: item.mediaType === 'tv' ? 'show' : 'movie',
-            artwork_url: item.posterUrl,
-          }, () => {});
+        for (let index = 0; index < items.length; index++) {
+          const item = items[index];
+          const folderId = await resolveUploadFolderId(item.folderPath);
+          await liveNasApi.uploadMedia(
+            connection,
+            item.file,
+            {
+              title: item.title,
+              language: item.language,
+              genre: item.genre,
+              description: item.synopsis,
+              release_date: item.releaseDate,
+              media_type: item.mediaType === 'tv' ? 'show' : 'movie',
+              external_id: item.externalId,
+              metadata_provider: item.metadataProvider,
+              artwork_url: item.posterUrl,
+            },
+            (percent, info) => {
+              options.onProgress?.({
+                fileIndex: index,
+                totalFiles: items.length,
+                fileName: item.fileName,
+                phase: info?.phase ?? 'uploading',
+                bytesUploaded: info?.bytesUploaded ?? Math.round((percent / 100) * item.file.size),
+                totalBytes: info?.totalBytes ?? item.file.size,
+                percent,
+                chunkIndex: info?.chunkIndex,
+                totalChunks: info?.totalChunks,
+                speedBytesPerSec: info?.speedBytesPerSec,
+              });
+            },
+            { folderId, signal: options.signal }
+          );
+          uploadedCount += 1;
         }
         setMovies(await liveNasApi.getMovies(connection));
         appendAudit({ category: 'movies', action: 'Videos Added', detail: `Added ${items.length} title(s) to Movies.`, status: 'ok' });
         pushToast({ tone: 'success', title: `Added ${items.length} ${items.length === 1 ? 'title' : 'titles'} to Movies` });
-        return true;
+        return { ok: true, uploadedCount };
       } catch (error) {
         await refreshLibrary();
-        reportActionError('Upload movies', error);
-        return false;
+        const formatted = formatNasError(error);
+        if (formatted.code === 'ERR_CANCELLED') {
+          pushToast({ tone: 'info', title: 'Video upload cancelled' });
+        } else {
+          appendAudit({
+            category: 'movies',
+            action: 'Upload Failed',
+            detail: `[${formatted.code}] ${formatted.message}`,
+            status: 'error',
+          });
+          reportActionError('Upload movies', error);
+        }
+        return { ok: false, uploadedCount, error: formatted };
       }
     },
-    [connection, appendAudit, pushToast, refreshLibrary, reportActionError]
+    [connection, appendAudit, pushToast, refreshLibrary, reportActionError, resolveUploadFolderId]
   );
 
   const updateMovie = useCallback(
