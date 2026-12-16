@@ -67,6 +67,7 @@ interface PendingTrackDraft {
   checksum?: string;
   duplicateMatch?: DuplicateCheckResult | null;
   allowDuplicate?: boolean;
+  lookupStatus?: 'idle' | 'looking_up' | 'matched' | 'not_found' | 'error';
 }
 
 interface MusicCatalogMatch {
@@ -189,6 +190,8 @@ export function MusicApp() {
   const [activeDraftIdx, setActiveDraftIdx] = useState(0);
   const [catalogMatches, setCatalogMatches] = useState<MusicCatalogMatch[]>([]);
   const [isLookingUp, setIsLookingUp] = useState(false);
+  const [batchLookupProgress, setBatchLookupProgress] = useState<{ current: number; total: number } | null>(null);
+  const [autoRemoveUnmatched, setAutoRemoveUnmatched] = useState(false);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<MediaUploadProgress | null>(null);
   const [uploadError, setUploadError] = useState<{ code: string; message: string } | null>(null);
@@ -199,6 +202,7 @@ export function MusicApp() {
   const drawerArtworkInputRef = useRef<HTMLInputElement | null>(null);
   const lrcFileInputRef = useRef<HTMLInputElement | null>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
+  const batchLookupCancelRef = useRef(false);
 
   // Sync inspectedTrackId to draftEdit
   const liveInspectedTrack = useMemo(
@@ -502,19 +506,68 @@ export function MusicApp() {
     }
   };
 
-  const closeUploadModal = (draftsToRevoke: PendingTrackDraft[] | null = uploadDrafts) => {
-    draftsToRevoke?.forEach((draft) => {
-      if (draft.audioUrl?.startsWith('blob:')) URL.revokeObjectURL(draft.audioUrl);
-      if (draft.artworkUrl?.startsWith('blob:')) URL.revokeObjectURL(draft.artworkUrl);
+  const revokeDraftUrls = (draft: PendingTrackDraft) => {
+    if (draft.audioUrl?.startsWith('blob:')) URL.revokeObjectURL(draft.audioUrl);
+    if (draft.artworkUrl?.startsWith('blob:')) URL.revokeObjectURL(draft.artworkUrl);
+  };
+
+  const updateDraftById = (draftId: string, patch: Partial<PendingTrackDraft>) => {
+    setUploadDrafts((prev) =>
+      prev ? prev.map((item) => (item.id === draftId ? { ...item, ...patch } : item)) : null
+    );
+  };
+
+  const removeDraftsWhere = (predicate: (draft: PendingTrackDraft) => boolean) => {
+    setUploadDrafts((prev) => {
+      if (!prev) return null;
+      const toRemove = prev.filter(predicate);
+      toRemove.forEach(revokeDraftUrls);
+      const remaining = prev.filter((item) => !predicate(item));
+      if (remaining.length === 0) {
+        batchLookupCancelRef.current = true;
+        setCatalogMatches([]);
+        setUploadError(null);
+        setActiveDraftIdx(0);
+        return null;
+      }
+      setActiveDraftIdx((idx) => Math.max(0, Math.min(idx, remaining.length - 1)));
+      return remaining;
     });
+  };
+
+  const closeUploadModal = (draftsToRevoke: PendingTrackDraft[] | null = uploadDrafts) => {
+    batchLookupCancelRef.current = true;
+    setBatchLookupProgress(null);
+    draftsToRevoke?.forEach(revokeDraftUrls);
     setUploadDrafts(null);
     setCatalogMatches([]);
     setUploadError(null);
     setUploadProgress(null);
   };
 
+  const parseCatalogMatch = (metadata: Record<string, unknown>, draft: PendingTrackDraft): MusicCatalogMatch => {
+    const dupMatch =
+      metadata.duplicate === true && metadata.duplicate_match && typeof metadata.duplicate_match === 'object'
+        ? ({ duplicate: true, ...(metadata.duplicate_match as Record<string, unknown>) } as DuplicateCheckResult)
+        : null;
+    return {
+      title: typeof metadata.title === 'string' ? metadata.title : draft.title,
+      artist: typeof metadata.artist === 'string' ? metadata.artist : '',
+      album: typeof metadata.album === 'string' ? metadata.album : '',
+      language: typeof metadata.language === 'string' ? metadata.language : '',
+      genre: typeof metadata.genre === 'string' ? metadata.genre : '',
+      releaseDate: typeof metadata.release_date === 'string' ? metadata.release_date : '',
+      description: typeof metadata.description === 'string' ? metadata.description : '',
+      artworkUrl: typeof metadata.artwork_url === 'string' ? metadata.artwork_url : undefined,
+      metadataProvider: typeof metadata.metadata_provider === 'string' ? metadata.metadata_provider : undefined,
+      externalId: typeof metadata.external_id === 'string' ? metadata.external_id : undefined,
+      duplicateMatch: dupMatch,
+    };
+  };
+
   const handleLookupCatalog = async (draft: PendingTrackDraft) => {
     setIsLookingUp(true);
+    updateDraftById(draft.id, { lookupStatus: 'looking_up' });
     try {
       const metadata = await liveNasApi.lookupMetadata(connection, draft.fileName, 'music', {
         title: draft.title,
@@ -522,32 +575,20 @@ export function MusicApp() {
         size: draft.size,
         checksum: draft.checksum,
       });
-      const dupMatch =
-        metadata.duplicate === true && metadata.duplicate_match && typeof metadata.duplicate_match === 'object'
-          ? ({ duplicate: true, ...(metadata.duplicate_match as Record<string, unknown>) } as DuplicateCheckResult)
-          : null;
-      if (dupMatch) {
-        updateActiveDraft({ duplicateMatch: dupMatch });
+      const match = parseCatalogMatch(metadata, draft);
+      if (match.duplicateMatch) {
+        updateDraftById(draft.id, { duplicateMatch: match.duplicateMatch });
       }
       if (metadata.matched !== true) {
         setCatalogMatches([]);
+        updateDraftById(draft.id, { lookupStatus: 'not_found' });
         pushToast({ tone: 'info', title: 'No metadata match found' });
         return;
       }
-      setCatalogMatches([{
-        title: typeof metadata.title === 'string' ? metadata.title : draft.title,
-        artist: typeof metadata.artist === 'string' ? metadata.artist : '',
-        album: typeof metadata.album === 'string' ? metadata.album : '',
-        language: typeof metadata.language === 'string' ? metadata.language : '',
-        genre: typeof metadata.genre === 'string' ? metadata.genre : '',
-        releaseDate: typeof metadata.release_date === 'string' ? metadata.release_date : '',
-        description: typeof metadata.description === 'string' ? metadata.description : '',
-        artworkUrl: typeof metadata.artwork_url === 'string' ? metadata.artwork_url : undefined,
-        metadataProvider: typeof metadata.metadata_provider === 'string' ? metadata.metadata_provider : undefined,
-        externalId: typeof metadata.external_id === 'string' ? metadata.external_id : undefined,
-        duplicateMatch: dupMatch,
-      }]);
+      updateDraftById(draft.id, { lookupStatus: 'matched' });
+      setCatalogMatches([match]);
     } catch (error) {
+      updateDraftById(draft.id, { lookupStatus: 'error' });
       const formatted = formatNasError(error);
       pushToast({
         tone: 'error',
@@ -557,6 +598,114 @@ export function MusicApp() {
     } finally {
       setIsLookingUp(false);
     }
+  };
+
+  const handleBatchLookupCatalog = async () => {
+    if (!uploadDrafts || uploadDrafts.length === 0 || isUploading) return;
+    if (batchLookupProgress) {
+      batchLookupCancelRef.current = true;
+      return;
+    }
+
+    const targets = [...uploadDrafts];
+    batchLookupCancelRef.current = false;
+    setBatchLookupProgress({ current: 0, total: targets.length });
+
+    let matchedCount = 0;
+    let notFoundCount = 0;
+    let errorCount = 0;
+    const unmatchedIds: string[] = [];
+
+    for (let i = 0; i < targets.length; i++) {
+      if (batchLookupCancelRef.current) break;
+      const draft = targets[i];
+      setBatchLookupProgress({ current: i + 1, total: targets.length });
+      updateDraftById(draft.id, { lookupStatus: 'looking_up' });
+
+      try {
+        const metadata = await liveNasApi.lookupMetadata(connection, draft.fileName, 'music', {
+          title: draft.title,
+          artist: draft.artist,
+          size: draft.size,
+          checksum: draft.checksum,
+        });
+        if (batchLookupCancelRef.current) break;
+
+        const match = parseCatalogMatch(metadata, draft);
+        if (metadata.matched !== true) {
+          notFoundCount += 1;
+          unmatchedIds.push(draft.id);
+          updateDraftById(draft.id, {
+            lookupStatus: 'not_found',
+            ...(match.duplicateMatch ? { duplicateMatch: match.duplicateMatch } : {}),
+          });
+          continue;
+        }
+
+        matchedCount += 1;
+        const patch: Partial<PendingTrackDraft> = {
+          title: match.title || draft.title,
+          artist: match.artist || draft.artist,
+          album: match.album || draft.album,
+          language: match.language || draft.language,
+          genre: match.genre || draft.genre,
+          releaseDate: match.releaseDate || draft.releaseDate,
+          description: match.description || draft.description,
+          artworkUrl: match.artworkUrl || draft.artworkUrl,
+          metadataProvider: match.metadataProvider,
+          externalId: match.externalId,
+          duplicateMatch: match.duplicateMatch ?? draft.duplicateMatch,
+          lookupStatus: 'matched',
+        };
+        updateDraftById(draft.id, patch);
+
+        if (!match.duplicateMatch) {
+          try {
+            const dup = await liveNasApi.checkDuplicate(connection, {
+              kind: 'music',
+              filename: draft.fileName,
+              size: draft.size,
+              checksum: draft.checksum,
+              title: patch.title,
+              artist: patch.artist,
+              album: patch.album,
+              external_id: patch.externalId,
+            });
+            updateDraftById(draft.id, { duplicateMatch: dup.duplicate ? dup : null });
+          } catch {
+            // Keep existing duplicate state if check fails.
+          }
+        }
+      } catch {
+        errorCount += 1;
+        updateDraftById(draft.id, { lookupStatus: 'error' });
+      }
+    }
+
+    const cancelled = batchLookupCancelRef.current;
+    batchLookupCancelRef.current = false;
+    setBatchLookupProgress(null);
+
+    if (!cancelled && autoRemoveUnmatched && unmatchedIds.length > 0) {
+      const dropSet = new Set(unmatchedIds);
+      removeDraftsWhere((item) => dropSet.has(item.id));
+    }
+
+    pushToast({
+      tone: notFoundCount > 0 || errorCount > 0 ? 'info' : 'success',
+      title: cancelled ? 'Batch lookup stopped' : 'Batch lookup complete',
+      description: [
+        `${matchedCount} matched`,
+        notFoundCount > 0
+          ? autoRemoveUnmatched
+            ? `${notFoundCount} not found & removed`
+            : `${notFoundCount} not found`
+          : null,
+        errorCount > 0 ? `${errorCount} failed` : null,
+      ]
+        .filter(Boolean)
+        .join(' · '),
+    });
   };
 
   const handleSubmitUploads = async () => {
@@ -1919,53 +2068,155 @@ export function MusicApp() {
             onClick={(e) => e.stopPropagation()}
             className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[#E4E4E7] bg-white shadow-2xl dark:border-[#202026] dark:bg-[#0D0D10]"
           >
-            <div className="flex items-center justify-between border-b border-[#E4E4E7] bg-[#FAFAFA] px-5 py-3.5 dark:border-[#202026] dark:bg-[#08080A]">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E4E4E7] bg-[#FAFAFA] px-5 py-3.5 dark:border-[#202026] dark:bg-[#08080A]">
               <div>
                 <h2 className="font-display text-sm font-semibold text-[#18181B] dark:text-[#F4F4F5]">
                   Upload Audio &amp; Review Metadata ({uploadDrafts.length} {uploadDrafts.length === 1 ? 'file' : 'files'})
                 </h2>
                 <p className="text-xs text-[#71717A] dark:text-[#A1A1AA]">
-                  Embedded ID3 tags &amp; audio duration are read automatically. Refine or match with Catalog Lookup.
+                  Embedded ID3 tags &amp; duration inspected. Use Batch Lookup to auto-match or remove unmatched tracks.
                 </p>
               </div>
-              <button
-                type="button"
-                disabled={isUploading}
-                onClick={() => closeUploadModal()}
-                className="rounded p-1 text-[#71717A] hover:bg-[#EAEAEA] disabled:opacity-40 dark:hover:bg-[#141418]"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                {uploadDrafts.length > 1 && (
+                  <>
+                    <label className="flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#E4E4E7] bg-white px-2.5 py-1 text-[11px] text-[#52525B] dark:border-[#202026] dark:bg-[#0D0D10] dark:text-[#A1A1AA]">
+                      <input
+                        type="checkbox"
+                        checked={autoRemoveUnmatched}
+                        disabled={Boolean(batchLookupProgress) || isUploading}
+                        onChange={(e) => setAutoRemoveUnmatched(e.target.checked)}
+                        className="accent-[#E11D48]"
+                      />
+                      Auto-remove not found
+                    </label>
+                    <button
+                      type="button"
+                      disabled={isUploading}
+                      onClick={() => void handleBatchLookupCatalog()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-[#E11D48]/12 px-2.5 py-1.5 text-xs font-medium text-[#E11D48] hover:bg-[#E11D48]/20 disabled:opacity-50 dark:text-[#FB7185]"
+                    >
+                      {batchLookupProgress ? (
+                        <LoaderCircle className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5" />
+                      )}
+                      {batchLookupProgress
+                        ? `Stop (${batchLookupProgress.current}/${batchLookupProgress.total})`
+                        : 'Batch Lookup'}
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  disabled={isUploading}
+                  onClick={() => closeUploadModal()}
+                  className="rounded p-1 text-[#71717A] hover:bg-[#EAEAEA] disabled:opacity-40 dark:hover:bg-[#141418]"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
             </div>
 
             <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-5 md:flex-row md:gap-6">
-              <div className="mb-4 space-y-4 md:mb-0 md:w-64 md:shrink-0">
-                {uploadDrafts.length > 1 && (
-                  <div>
-                    <p className="mb-1.5 text-[11px] font-semibold text-[#71717A] dark:text-[#A1A1AA]">Staged Files</p>
-                    <div className="space-y-1">
-                      {uploadDrafts.map((d, idx) => (
-                        <button
-                          key={d.id}
-                          type="button"
-                          onClick={() => setActiveDraftIdx(idx)}
-                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
-                            idx === activeDraftIdx
-                              ? 'bg-[#E11D48] font-medium text-white'
-                              : 'bg-[#FAFAFA] text-[#18181B] hover:bg-[#F4F4F5] dark:bg-[#000000] dark:text-[#F4F4F5]'
-                          }`}
-                        >
-                          <span className="truncate">{d.title}</span>
-                          {d.duplicateMatch?.duplicate && !d.allowDuplicate && (
-                            <span className="shrink-0 rounded bg-[#F59E0B]/25 px-1.5 py-0.5 text-[10px] font-semibold text-[#FBBF24]">
-                              Dup
-                            </span>
+              <div className="mb-4 space-y-4 md:mb-0 md:w-72 md:shrink-0">
+                {uploadDrafts.length > 1 && (() => {
+                  const notFoundCount = uploadDrafts.filter((d) => d.lookupStatus === 'not_found').length;
+                  const dupCount = uploadDrafts.filter((d) => d.duplicateMatch?.duplicate && !d.allowDuplicate).length;
+                  return (
+                    <div>
+                      <div className="mb-1.5 flex items-center justify-between gap-2">
+                        <p className="text-[11px] font-semibold text-[#71717A] dark:text-[#A1A1AA]">
+                          Staged Files ({uploadDrafts.length})
+                        </p>
+                      </div>
+                      <div className="max-h-56 space-y-1 overflow-y-auto pr-0.5">
+                        {uploadDrafts.map((d, idx) => (
+                          <div
+                            key={d.id}
+                            className={`flex items-center gap-1 rounded-lg px-2 py-1 text-xs ${
+                              idx === activeDraftIdx
+                                ? 'bg-[#E11D48] font-medium text-white'
+                                : 'bg-[#FAFAFA] text-[#18181B] hover:bg-[#F4F4F5] dark:bg-[#000000] dark:text-[#F4F4F5]'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveDraftIdx(idx);
+                                setCatalogMatches([]);
+                              }}
+                              className="flex min-w-0 flex-1 items-center justify-between gap-1.5 py-0.5 text-left"
+                            >
+                              <span className="truncate">{d.title}</span>
+                              <span className="flex shrink-0 items-center gap-1">
+                                {d.lookupStatus === 'looking_up' && <LoaderCircle className="h-3 w-3 animate-spin" />}
+                                {d.lookupStatus === 'matched' && (
+                                  <Check className={`h-3 w-3 ${idx === activeDraftIdx ? 'text-white' : 'text-[#16A34A]'}`} />
+                                )}
+                                {d.lookupStatus === 'not_found' && (
+                                  <span
+                                    className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                      idx === activeDraftIdx
+                                        ? 'bg-white/25 text-white'
+                                        : 'bg-[#F43F5E]/15 text-[#E11D48] dark:text-[#FB7185]'
+                                    }`}
+                                  >
+                                    Not found
+                                  </span>
+                                )}
+                                {d.duplicateMatch?.duplicate && !d.allowDuplicate && (
+                                  <span className="rounded bg-[#F59E0B]/25 px-1.5 py-0.5 text-[10px] font-semibold text-[#FBBF24]">
+                                    Dup
+                                  </span>
+                                )}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              title="Remove from queue"
+                              disabled={isUploading || Boolean(batchLookupProgress)}
+                              onClick={() => removeDraftsWhere((item) => item.id === d.id)}
+                              className={`shrink-0 rounded p-0.5 disabled:opacity-40 ${
+                                idx === activeDraftIdx ? 'hover:bg-white/20' : 'text-[#71717A] hover:text-[#E11D48]'
+                              }`}
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                      {(notFoundCount > 0 || dupCount > 0) && (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {notFoundCount > 0 && (
+                            <button
+                              type="button"
+                              disabled={isUploading || Boolean(batchLookupProgress)}
+                              onClick={() => removeDraftsWhere((item) => item.lookupStatus === 'not_found')}
+                              className="inline-flex items-center gap-1 rounded-md border border-[#F43F5E]/30 bg-[#F43F5E]/10 px-2 py-1 text-[11px] font-medium text-[#E11D48] hover:bg-[#F43F5E]/20 disabled:opacity-40 dark:text-[#FB7185]"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              Remove Not Found ({notFoundCount})
+                            </button>
                           )}
-                        </button>
-                      ))}
+                          {dupCount > 0 && (
+                            <button
+                              type="button"
+                              disabled={isUploading || Boolean(batchLookupProgress)}
+                              onClick={() =>
+                                removeDraftsWhere((item) => Boolean(item.duplicateMatch?.duplicate && !item.allowDuplicate))
+                              }
+                              className="inline-flex items-center gap-1 rounded-md border border-[#F59E0B]/30 bg-[#F59E0B]/10 px-2 py-1 text-[11px] font-medium text-[#B45309] hover:bg-[#F59E0B]/20 disabled:opacity-40 dark:text-[#FBBF24]"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                              Remove Duplicates ({dupCount})
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
 
                 <div className="rounded-xl border border-[#E4E4E7] bg-[#FAFAFA] p-3 dark:border-[#202026] dark:bg-[#08080A]">
                   <div className="mb-2 flex items-center justify-between">
@@ -1974,7 +2225,7 @@ export function MusicApp() {
                     </span>
                     <button
                       type="button"
-                      disabled={isLookingUp || isUploading}
+                      disabled={isLookingUp || Boolean(batchLookupProgress) || isUploading}
                       onClick={() => void handleLookupCatalog(activeDraft)}
                       className="inline-flex items-center gap-1 rounded-md bg-[#E11D48]/12 px-2 py-1 text-[11px] font-medium text-[#E11D48] hover:bg-[#E11D48]/20 disabled:opacity-50 dark:text-[#FB7185]"
                     >
@@ -1983,9 +2234,27 @@ export function MusicApp() {
                     </button>
                   </div>
                   <div className="space-y-1.5">
-                    {catalogMatches.length === 0 && (
+                    {activeDraft.lookupStatus === 'not_found' && catalogMatches.length === 0 && (
+                      <div className="rounded-lg border border-[#F43F5E]/30 bg-[#F43F5E]/8 p-2 text-[11px]">
+                        <p className="font-medium text-[#E11D48] dark:text-[#FB7185]">
+                          Not found in AcoustID, iTunes, Deezer, or MusicBrainz.
+                        </p>
+                        <button
+                          type="button"
+                          disabled={isUploading}
+                          onClick={() => removeDraftsWhere((item) => item.id === activeDraft.id)}
+                          className="mt-1.5 inline-flex items-center gap-1 rounded bg-[#E11D48] px-2 py-1 text-[11px] font-medium text-white hover:bg-[#BE123C]"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                          Delete from queue
+                        </button>
+                      </div>
+                    )}
+                    {activeDraft.lookupStatus !== 'not_found' && catalogMatches.length === 0 && (
                       <p className="text-[11px] text-[#71717A]">
-                        Search the NAS metadata provider to find a match.
+                        {activeDraft.metadataProvider
+                          ? `Matched via ${activeDraft.metadataProvider}. Click Lookup to re-check.`
+                          : 'Search the NAS metadata provider to find a match.'}
                       </p>
                     )}
                     {catalogMatches.map((sug, idx) => (
@@ -2028,19 +2297,7 @@ export function MusicApp() {
                   allowDuplicate={Boolean(activeDraft.allowDuplicate)}
                   disabled={isUploading}
                   onToggleAllow={(allow) => updateActiveDraft({ allowDuplicate: allow })}
-                  onRemoveDraft={() => {
-                    if (activeDraft.audioUrl?.startsWith('blob:')) URL.revokeObjectURL(activeDraft.audioUrl);
-                    if (activeDraft.artworkUrl?.startsWith('blob:')) URL.revokeObjectURL(activeDraft.artworkUrl);
-                    const remaining = uploadDrafts.filter((d) => d.id !== activeDraft.id);
-                    if (remaining.length === 0) {
-                      setUploadDrafts(null);
-                      setCatalogMatches([]);
-                      setUploadError(null);
-                    } else {
-                      setUploadDrafts(remaining);
-                      setActiveDraftIdx((idx) => Math.min(idx, remaining.length - 1));
-                    }
-                  }}
+                  onRemoveDraft={() => removeDraftsWhere((item) => item.id === activeDraft.id)}
                 />
                 <div className="flex items-center gap-4">
                   <AlbumArt
@@ -2048,9 +2305,20 @@ export function MusicApp() {
                     size="md"
                   />
                   <div className="min-w-0 flex-1">
-                    <p className="truncate font-mono-tabular text-xs text-[#71717A] dark:text-[#A1A1AA]">
-                      {activeDraft.fileName} · {formatBytes(activeDraft.size)} · {formatDuration(activeDraft.duration)}
-                    </p>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="truncate font-mono-tabular text-xs text-[#71717A] dark:text-[#A1A1AA]">
+                        {activeDraft.fileName} · {formatBytes(activeDraft.size)} · {formatDuration(activeDraft.duration)}
+                      </p>
+                      <button
+                        type="button"
+                        disabled={isUploading || Boolean(batchLookupProgress)}
+                        onClick={() => removeDraftsWhere((item) => item.id === activeDraft.id)}
+                        className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[#71717A] hover:bg-[#F4F4F5] hover:text-[#E11D48] disabled:opacity-40 dark:hover:bg-[#141418]"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        Remove
+                      </button>
+                    </div>
                     {activeDraft.extractedFromId3 && (
                       <p className="mt-0.5 text-[11px] font-medium text-[#16A34A] dark:text-[#4ADE80]">
                         ID3 tags &amp; duration inspected from local audio file
@@ -2205,7 +2473,7 @@ export function MusicApp() {
               </button>
               <button
                 type="button"
-                disabled={isUploading}
+                disabled={isUploading || Boolean(batchLookupProgress)}
                 onClick={() => void handleSubmitUploads()}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#E11D48] px-4 py-1.5 text-xs font-medium text-white hover:bg-[#BE123C] disabled:cursor-not-allowed disabled:opacity-60"
               >
