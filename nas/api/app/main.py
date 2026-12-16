@@ -347,16 +347,16 @@ def media_kind(path: Path) -> str:
 
 
 def media_metadata(path: Path) -> dict[str, str | None]:
-    metadata: dict[str, str | None] = {"title": path.stem, "artist": None, "album": None, "language": None, "genre": None, "description": None, "release_date": None, "external_id": None, "metadata_provider": None, "artwork_path": None, "dominant_color": None, "checksum": None, "duration": "0"}
+    metadata: dict[str, str | None] = {"title": path.stem, "artist": None, "album": None, "lyrics": None, "language": None, "genre": None, "description": None, "release_date": None, "external_id": None, "metadata_provider": None, "artwork_path": None, "dominant_color": None, "checksum": None, "duration": "0"}
     ffprobe = shutil.which("ffprobe")
     if ffprobe:
         try:
-            result = subprocess.run([ffprobe, "-v", "quiet", "-show_entries", "format=duration:format_tags=title,artist,album,genre,language,date:stream_tags=title,artist,album,genre,language,date", "-of", "default=noprint_wrappers=1", str(path)], capture_output=True, text=True, timeout=8, check=True)
+            result = subprocess.run([ffprobe, "-v", "quiet", "-show_entries", "format=duration:format_tags=title,artist,album,genre,language,date,lyrics,unsyncedlyrics:stream_tags=title,artist,album,genre,language,date,lyrics,unsyncedlyrics", "-of", "default=noprint_wrappers=1", str(path)], capture_output=True, text=True, timeout=8, check=True)
             seen_tags: set[str] = set()
             for line in result.stdout.splitlines():
                 key, _, value = line.partition("=")
                 key = key.rsplit(":", 1)[-1].lower()
-                key = {"date": "release_date"}.get(key, key)
+                key = {"date": "release_date", "unsyncedlyrics": "lyrics"}.get(key, key)
                 if key in metadata and value and key not in seen_tags:
                     metadata[key] = value
                     seen_tags.add(key)
@@ -439,9 +439,110 @@ def artist_credit_name(credit: list[Any] | None) -> str | None:
     return result or None
 
 
+def _clean_music_text(raw: str) -> str:
+    text = raw.replace("_", " ").replace(".", " ")
+    text = re.sub(r"\[[^]]*\]", " ", text)
+    text = re.sub(
+        r"\([^)]*(?:kbps|flac|mp3|m4a|aac|wav|hq|hd|audio|video|lyrical|lyrics|official|soundtrack|ost|from\b|isongs|pagalworld|sensongs|naasongs)[^)]*\)",
+        " ",
+        text,
+        flags=re.I,
+    )
+    text = re.sub(r"\b(?:www\.[a-z0-9.-]+|(?:320|256|192|160|128|96)\s*kbps|flac|hq|audio\s*song|full\s*song|video\s*song|official\s*(?:audio|video)|lyrical)\b", " ", text, flags=re.I)
+    text = re.sub(r"^\s*\d{1,3}[\s._-]+(?=[A-Za-z])", "", text)
+    text = re.sub(r"\s+", " ", text).strip(" -_")
+    return text
+
+
+def music_query_combinations(
+    path: Path,
+    metadata: dict[str, str | None],
+) -> tuple[list[tuple[str, str | None]], str, str | None]:
+    """Generate ordered (title, artist) search combinations including song-only queries."""
+    raw_stem = _clean_music_text(path.stem) or path.stem
+    raw_title = str(metadata.get("title") or "").strip()
+    explicit_artist = str(metadata.get("artist") or "").strip() or None
+    has_explicit_title = bool(raw_title and raw_title != path.stem)
+
+    candidates: list[tuple[str, str | None]] = []
+
+    def add_pair(t: str | None, a: str | None = None) -> None:
+        clean_t = _clean_music_text(t or "") if t and t == path.stem else re.sub(r"\s+", " ", (t or "")).strip(" -_")
+        clean_a = re.sub(r"\s+", " ", (a or "")).strip(" -_") or None
+        if not clean_t:
+            return
+        pair = (clean_t, clean_a)
+        if not any(normalized_text(existing_t) == normalized_text(clean_t) and normalized_text(existing_a) == normalized_text(clean_a) for existing_t, existing_a in candidates):
+            candidates.append(pair)
+
+    if has_explicit_title:
+        add_pair(raw_title, explicit_artist)
+        if explicit_artist:
+            # Rescues cases where artist tag is wrong, composer-only, or multi-artist.
+            add_pair(raw_title, None)
+
+    parts = [p.strip() for p in re.split(r"\s+-\s+", raw_stem) if p.strip()]
+    if len(parts) >= 2:
+        add_pair(parts[1], parts[0])   # Artist/Album - Song
+        add_pair(parts[0], parts[1])   # Song - Artist/Album
+        add_pair(" ".join(parts), None)  # Combined Album + Song phrase
+        add_pair(parts[1], None)       # Song name only (right half)
+        add_pair(parts[0], None)       # Song name only (left half)
+    else:
+        if not has_explicit_title and explicit_artist:
+            add_pair(raw_stem, explicit_artist)
+        by_match = re.match(r"^(.+?)\s+by\s+(.+)$", raw_stem, flags=re.I)
+        if by_match:
+            add_pair(by_match.group(1), by_match.group(2))
+            add_pair(by_match.group(1), None)
+        add_pair(raw_stem, None)
+        words = raw_stem.split()
+        if len(words) > 5:
+            add_pair(" ".join(words[:5]), None)
+
+    primary_title, primary_artist = candidates[0] if candidates else (raw_stem, explicit_artist)
+    return candidates, primary_title, primary_artist
+
+
+def _score_music_candidate(
+    wanted_title: str,
+    wanted_artist: str | None,
+    cand_title: str | None,
+    cand_artist: str | None,
+    cand_album: str | None = None,
+) -> float:
+    norm_cand_title = normalized_text(cand_title)
+    if not norm_cand_title:
+        return 0.0
+    norm_wanted_title = normalized_text(wanted_title)
+    title_score = SequenceMatcher(None, norm_wanted_title, norm_cand_title).ratio()
+    if cand_album:
+        combined_album_title = normalized_text(f"{cand_album} {cand_title}")
+        title_score = max(title_score, SequenceMatcher(None, norm_wanted_title, combined_album_title).ratio())
+
+    if wanted_artist:
+        norm_wanted_artist = normalized_text(wanted_artist)
+        norm_cand_artist = normalized_text(cand_artist)
+        norm_cand_album = normalized_text(cand_album)
+        artist_score = SequenceMatcher(None, norm_wanted_artist, norm_cand_artist).ratio() if norm_cand_artist else 0.0
+        album_score = SequenceMatcher(None, norm_wanted_artist, norm_cand_album).ratio() if norm_cand_album else 0.0
+        return title_score * 0.72 + max(artist_score, album_score) * 0.28
+    return title_score
+
+
+def _merge_music_result(primary: dict[str, str | None], fallback: dict[str, str | None]) -> dict[str, str | None]:
+    if not primary:
+        return dict(fallback)
+    merged = dict(primary)
+    for key in ("title", "artist", "album", "genre", "language", "release_date", "_artwork_url"):
+        if not merged.get(key) and fallback.get(key):
+            merged[key] = fallback[key]
+    return merged
+
+
 def acoustid_recording_id(path: Path) -> str | None:
     fpcalc = shutil.which("fpcalc")
-    if not ACOUSTID_APP_KEY or not fpcalc:
+    if not ACOUSTID_APP_KEY or not fpcalc or not path.is_file():
         return None
     try:
         result = subprocess.run([fpcalc, "-json", "-length", "120", str(path)], capture_output=True, text=True, timeout=45, check=True)
@@ -465,35 +566,17 @@ def acoustid_recording_id(path: Path) -> str | None:
     return None
 
 
-def music_metadata_lookup(path: Path, metadata: dict[str, str | None], *, force_match: bool = False) -> dict[str, str | None]:
-    title = str(metadata.get("title") or path.stem)
-    artist = str(metadata.get("artist") or "")
-    recording_id = acoustid_recording_id(path)
-    recording: dict[str, Any] | None = None
-    if recording_id:
-        response = musicbrainz_json(f"recording/{recording_id}", {"inc": "artists+releases+tags", "fmt": "json"})
-        recording = response if response and response.get("id") else None
-    if recording is None:
-        terms = f'recording:"{title}"' + (f' AND artist:"{artist}"' if artist else "")
-        response = musicbrainz_json("recording/", {"query": terms, "limit": "5", "inc": "artists+releases+tags", "fmt": "json"})
-        candidates = response.get("recordings", []) if response else []
-        scored: list[tuple[float, dict[str, Any]]] = []
-        wanted_title = normalized_text(title)
-        wanted_artist = normalized_text(artist)
-        for candidate in candidates:
-            candidate_artist = normalized_text(artist_credit_name(candidate.get("artist-credit")))
-            title_score = SequenceMatcher(None, wanted_title, normalized_text(candidate.get("title"))).ratio()
-            artist_score = SequenceMatcher(None, wanted_artist, candidate_artist).ratio() if wanted_artist and candidate_artist else 0.6
-            score = title_score * 0.75 + artist_score * 0.25 if wanted_artist else title_score
-            scored.append((score, candidate))
-        if scored:
-            score, best = max(scored, key=lambda row: row[0])
-            if score >= 0.82:
-                recording = best
-    if not recording:
-        return {}
-
-    result: dict[str, str | None] = {"metadata_provider": "musicbrainz", "external_id": f"musicbrainz:{recording.get('id')}"}
+def _musicbrainz_recording_to_result(
+    recording: dict[str, Any],
+    path: Path,
+    metadata: dict[str, str | None],
+    *,
+    force_match: bool,
+) -> dict[str, str | None]:
+    result: dict[str, str | None] = {
+        "metadata_provider": "musicbrainz",
+        "external_id": f"musicbrainz:{recording.get('id')}",
+    }
     if force_match or not metadata.get("title") or metadata.get("title") == path.stem:
         result["title"] = recording.get("title")
     if force_match or not metadata.get("artist"):
@@ -522,63 +605,209 @@ def music_metadata_lookup(path: Path, metadata: dict[str, str | None], *, force_
     return result
 
 
+def musicbrainz_music_metadata_lookup(
+    path: Path,
+    metadata: dict[str, str | None],
+    *,
+    force_match: bool = False,
+    allow_text_search: bool = True,
+) -> dict[str, str | None]:
+    recording_id = acoustid_recording_id(path)
+    recording: dict[str, Any] | None = None
+    if recording_id:
+        response = musicbrainz_json(f"recording/{recording_id}", {"inc": "artists+releases+tags", "fmt": "json"})
+        recording = response if response and response.get("id") else None
+
+    if recording is None and allow_text_search:
+        combinations, _, _ = music_query_combinations(path, metadata)
+        for title_q, artist_q in combinations[:3]:
+            terms = f'recording:"{title_q}"' + (f' AND artist:"{artist_q}"' if artist_q else "")
+            response = musicbrainz_json("recording/", {"query": terms, "limit": "5", "inc": "artists+releases+tags", "fmt": "json"})
+            candidates = response.get("recordings", []) if response else []
+            scored: list[tuple[float, dict[str, Any]]] = []
+            for candidate in candidates:
+                cand_artist = artist_credit_name(candidate.get("artist-credit"))
+                cand_releases = candidate.get("releases") or []
+                cand_album = cand_releases[0].get("title") if cand_releases else None
+                score = _score_music_candidate(title_q, artist_q, candidate.get("title"), cand_artist, cand_album)
+                scored.append((score, candidate))
+            if scored:
+                score, best = max(scored, key=lambda row: row[0])
+                threshold = 0.80 if artist_q else 0.86
+                if score >= threshold:
+                    recording = best
+                    break
+
+    if not recording:
+        return {}
+    return _musicbrainz_recording_to_result(recording, path, metadata, force_match=force_match)
+
+
 def itunes_music_metadata_lookup(path: Path, metadata: dict[str, str | None]) -> dict[str, str | None]:
     global ITUNES_LAST_REQUEST
-    with ITUNES_LOCK:
-        wait = 3.1 - (time.monotonic() - ITUNES_LAST_REQUEST)
-        if wait > 0:
-            time.sleep(wait)
-        ITUNES_LAST_REQUEST = time.monotonic()
+    combinations, _, _ = music_query_combinations(path, metadata)
+    for title_q, artist_q in combinations[:4]:
+        with ITUNES_LOCK:
+            wait = 1.1 - (time.monotonic() - ITUNES_LAST_REQUEST)
+            if wait > 0:
+                time.sleep(wait)
+            ITUNES_LAST_REQUEST = time.monotonic()
 
-    title = str(metadata.get("title") or path.stem)
-    artist = str(metadata.get("artist") or "")
-    term = " ".join(part for part in (artist, title) if part)
-    query = urllib.parse.urlencode({
-        "term": term,
-        "country": ITUNES_COUNTRY or "US",
-        "media": "music",
-        "entity": "song",
-        "limit": "10",
-        "lang": "en_us",
-    })
-    response = request_json(f"https://itunes.apple.com/search?{query}", timeout=8)
-    candidates = response.get("results", []) if response else []
-    wanted_title = normalized_text(title)
-    wanted_artist = normalized_text(artist)
-    scored: list[tuple[float, dict[str, Any]]] = []
-    for candidate in candidates:
-        candidate_title = normalized_text(candidate.get("trackName"))
-        candidate_artist = normalized_text(candidate.get("artistName"))
-        if not candidate_title:
+        term = " ".join(part for part in (artist_q, title_q) if part)
+        query = urllib.parse.urlencode({
+            "term": term,
+            "country": ITUNES_COUNTRY or "US",
+            "media": "music",
+            "entity": "song",
+            "limit": "10",
+            "lang": "en_us",
+        })
+        response = request_json(f"https://itunes.apple.com/search?{query}", timeout=8)
+        candidates = response.get("results", []) if response else []
+        scored = [
+            (
+                _score_music_candidate(
+                    title_q,
+                    artist_q,
+                    candidate.get("trackName"),
+                    candidate.get("artistName"),
+                    candidate.get("collectionName"),
+                ),
+                candidate,
+            )
+            for candidate in candidates
+            if candidate.get("trackName")
+        ]
+        if not scored:
             continue
-        title_score = SequenceMatcher(None, wanted_title, candidate_title).ratio()
-        if wanted_artist:
-            artist_score = SequenceMatcher(None, wanted_artist, candidate_artist).ratio() if candidate_artist else 0
-            score = title_score * 0.72 + artist_score * 0.28
-        else:
-            score = title_score
-        scored.append((score, candidate))
-    if not scored:
-        return {}
-    score, candidate = max(scored, key=lambda row: row[0])
-    if score < 0.84:
-        return {}
+        score, candidate = max(scored, key=lambda row: row[0])
+        threshold = 0.80 if artist_q else 0.86
+        if score < threshold:
+            continue
 
-    artwork = candidate.get("artworkUrl100")
-    if artwork:
-        artwork = re.sub(r"/\d+x\d+bb\.", "/600x600bb.", artwork)
-    release_date = str(candidate.get("releaseDate") or "")[:10] or None
-    track_id = candidate.get("trackId")
-    return {
-        "title": candidate.get("trackName"),
-        "artist": candidate.get("artistName"),
-        "album": candidate.get("collectionName"),
-        "genre": candidate.get("primaryGenreName"),
-        "release_date": release_date,
-        "external_id": f"itunes:song:{track_id}" if track_id else None,
-        "metadata_provider": "itunes",
-        "_artwork_url": artwork,
-    }
+        artwork = candidate.get("artworkUrl100")
+        if artwork:
+            artwork = re.sub(r"/\d+x\d+bb\.", "/600x600bb.", artwork)
+        release_date = str(candidate.get("releaseDate") or "")[:10] or None
+        track_id = candidate.get("trackId")
+        return {
+            "title": candidate.get("trackName"),
+            "artist": candidate.get("artistName"),
+            "album": candidate.get("collectionName"),
+            "genre": candidate.get("primaryGenreName"),
+            "release_date": release_date,
+            "external_id": f"itunes:song:{track_id}" if track_id else None,
+            "metadata_provider": "itunes",
+            "_artwork_url": artwork,
+        }
+    return {}
+
+
+def deezer_music_metadata_lookup(path: Path, metadata: dict[str, str | None]) -> dict[str, str | None]:
+    combinations, _, _ = music_query_combinations(path, metadata)
+    for title_q, artist_q in combinations[:4]:
+        q = f'artist:"{artist_q}" track:"{title_q}"' if artist_q else title_q
+        query = urllib.parse.urlencode({"q": q, "limit": "10"})
+        response = request_json(f"https://api.deezer.com/search/track?{query}", timeout=8)
+        candidates = response.get("data", []) if response else []
+        if not candidates and artist_q:
+            fallback_query = urllib.parse.urlencode({"q": f"{artist_q} {title_q}", "limit": "10"})
+            response = request_json(f"https://api.deezer.com/search/track?{fallback_query}", timeout=8)
+            candidates = response.get("data", []) if response else []
+
+        scored: list[tuple[float, dict[str, Any]]] = []
+        for candidate in candidates:
+            cand_title = candidate.get("title") or candidate.get("title_short")
+            cand_artist = (candidate.get("artist") or {}).get("name")
+            cand_album = (candidate.get("album") or {}).get("title")
+            score = _score_music_candidate(title_q, artist_q, cand_title, cand_artist, cand_album)
+            scored.append((score, candidate))
+        if not scored:
+            continue
+        score, candidate = max(scored, key=lambda row: row[0])
+        threshold = 0.80 if artist_q else 0.86
+        if score < threshold:
+            continue
+
+        album_obj = candidate.get("album") or {}
+        artist_obj = candidate.get("artist") or {}
+        artwork = album_obj.get("cover_xl") or album_obj.get("cover_big") or album_obj.get("cover_medium")
+        release_date: str | None = None
+        genre: str | None = None
+        album_id = album_obj.get("id")
+        if album_id:
+            album_detail = request_json(f"https://api.deezer.com/album/{album_id}", timeout=6)
+            if album_detail:
+                release_date = album_detail.get("release_date") or None
+                genre_data = (album_detail.get("genres") or {}).get("data") or []
+                if genre_data and isinstance(genre_data[0], dict):
+                    genre = genre_data[0].get("name")
+        track_id = candidate.get("id")
+        return {
+            "title": candidate.get("title"),
+            "artist": artist_obj.get("name"),
+            "album": album_obj.get("title"),
+            "genre": genre,
+            "release_date": release_date,
+            "external_id": f"deezer:track:{track_id}" if track_id else None,
+            "metadata_provider": "deezer",
+            "_artwork_url": artwork,
+        }
+    return {}
+
+
+def lrclib_lyrics_lookup(title: str | None, artist: str | None, album: str | None = None, duration: str | float | None = None) -> str | None:
+    if not title:
+        return None
+    params: dict[str, str] = {"track_name": title}
+    if artist:
+        params["artist_name"] = artist
+    if album:
+        params["album_name"] = album
+    try:
+        dur_int = int(round(float(duration or 0)))
+        if dur_int > 0:
+            params["duration"] = str(dur_int)
+    except (TypeError, ValueError):
+        pass
+    response = request_json(f"https://lrclib.net/api/get?{urllib.parse.urlencode(params)}", timeout=4)
+    if not response:
+        return None
+    lyrics = response.get("syncedLyrics") or response.get("plainLyrics")
+    return str(lyrics).strip() if lyrics else None
+
+
+def music_metadata_lookup(path: Path, metadata: dict[str, str | None], *, force_match: bool = False) -> dict[str, str | None]:
+    """Cascade across AcoustID, iTunes, Deezer, and MusicBrainz, merging missing fields."""
+    # 1. Exact audio fingerprint (when file exists on disk & ACOUSTID_APP_KEY is set)
+    result = musicbrainz_music_metadata_lookup(path, metadata, force_match=force_match, allow_text_search=False)
+
+    # 2. iTunes Search API (best fast coverage for regional/soundtrack/global + artwork)
+    if not result or not result.get("_artwork_url") or not result.get("genre"):
+        itunes_match = itunes_music_metadata_lookup(path, metadata)
+        if itunes_match:
+            result = _merge_music_result(result, itunes_match)
+
+    # 3. Deezer Public API (automatic fallback if not found in iTunes or missing fields)
+    if not result or not result.get("_artwork_url"):
+        deezer_match = deezer_music_metadata_lookup(path, metadata)
+        if deezer_match:
+            result = _merge_music_result(result, deezer_match)
+
+    # 4. MusicBrainz text search (3rd text provider fallback)
+    if not result:
+        result = musicbrainz_music_metadata_lookup(path, metadata, force_match=force_match, allow_text_search=True)
+
+    # 5. Free LRCLIB synced/plain lyrics when none embedded
+    if result and not metadata.get("lyrics") and not result.get("lyrics"):
+        resolved_title = result.get("title") or metadata.get("title")
+        resolved_artist = result.get("artist") or metadata.get("artist")
+        resolved_album = result.get("album") or metadata.get("album")
+        lyrics = lrclib_lyrics_lookup(resolved_title, resolved_artist, resolved_album, metadata.get("duration"))
+        if lyrics:
+            result["lyrics"] = lyrics
+
+    return result
 
 
 def omdb_request(params: dict[str, str]) -> dict[str, Any] | None:
@@ -705,7 +934,7 @@ def persist_artwork(url: str | None, checksum: str | None) -> tuple[str | None, 
         return None, None
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").lower()
-    trusted_host = host in {"coverartarchive.org", "m.media-amazon.com", "images-na.ssl-images-amazon.com", "archive.org"} or host.endswith(".mzstatic.com")
+    trusted_host = host in {"coverartarchive.org", "m.media-amazon.com", "images-na.ssl-images-amazon.com", "archive.org"} or host.endswith((".mzstatic.com", ".dzcdn.net"))
     if parsed.scheme not in {"http", "https"} or not trusted_host:
         return None, None
     secure_url = parsed._replace(scheme="https").geturl()
@@ -799,7 +1028,7 @@ def scan_library(*, enrich_external: bool = True) -> int:
             media_type = "movie" if kind == "movie" else kind
             if kind == "movie" and metadata.get("media_type") in {"movie", "show"}:
                 media_type = str(metadata["media_type"])
-            db.execute("INSERT OR REPLACE INTO media(name, path, kind, size, mime, title, artist, album, artwork_path, dominant_color, checksum, folder_id, media_type, duration, language, genre, description, release_date, external_id, metadata_provider, metadata_checked_at, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (target.name, relative.as_posix(), kind, target.stat().st_size, mimetypes.guess_type(target.name)[0], metadata["title"], metadata["artist"], metadata["album"], metadata["artwork_path"], metadata["dominant_color"], metadata["checksum"], folder, media_type, duration, metadata["language"], metadata["genre"], metadata["description"], metadata["release_date"], metadata["external_id"], metadata["metadata_provider"], metadata.get("metadata_checked_at"), datetime.now(timezone.utc).isoformat()))
+            db.execute("INSERT OR REPLACE INTO media(name, path, kind, size, mime, title, artist, album, lyrics, artwork_path, dominant_color, checksum, folder_id, media_type, duration, language, genre, description, release_date, external_id, metadata_provider, metadata_checked_at, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (target.name, relative.as_posix(), kind, target.stat().st_size, mimetypes.guess_type(target.name)[0], metadata["title"], metadata["artist"], metadata["album"], metadata.get("lyrics"), metadata["artwork_path"], metadata["dominant_color"], metadata["checksum"], folder, media_type, duration, metadata["language"], metadata["genre"], metadata["description"], metadata["release_date"], metadata["external_id"], metadata["metadata_provider"], metadata.get("metadata_checked_at"), datetime.now(timezone.utc).isoformat()))
             found += 1
 
         directories = sorted(
@@ -927,18 +1156,14 @@ def lookup_upload_metadata(
         raise HTTPException(status_code=400, detail="A file name is required")
     source = Path(safe_name)
     if kind == "music":
-        stem = source.stem.replace(".", " ").replace("_", " ").strip()
-        guessed_artist, separator, guessed_title = stem.partition(" - ")
         metadata: dict[str, str | None] = {
-            "title": title.strip() if title and title.strip() else (guessed_title.strip() if separator else stem),
-            "artist": artist.strip() if artist and artist.strip() else (guessed_artist.strip() if separator else None),
-            "album": None, "language": None, "genre": None, "description": None,
+            "title": title.strip() if title and title.strip() else source.stem,
+            "artist": artist.strip() if artist and artist.strip() else None,
+            "album": None, "lyrics": None, "language": None, "genre": None, "description": None,
             "release_date": None, "external_id": None, "metadata_provider": None,
             "artwork_path": None, "dominant_color": None, "checksum": None, "duration": None,
         }
         remote = music_metadata_lookup(source, metadata, force_match=True)
-        if not remote:
-            remote = itunes_music_metadata_lookup(source, metadata)
     else:
         parsed_title, _, detected_type = clean_media_title(source)
         metadata = {

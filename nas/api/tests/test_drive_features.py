@@ -357,6 +357,52 @@ class DriveFeatureTests(unittest.TestCase):
             self.assertEqual(archive.read("Archive/Inside/report.txt"), b"drive test content")
         asyncio.run(response.background())
 
+    def test_music_search_combinations_and_provider_cascade(self):
+        pairs, primary_title, _ = main.music_query_combinations(
+            Path("01 - Ala Vaikunthapurramuloo - Butta Bomma (320 kbps) [iSongs.info].mp3"),
+            {"title": None, "artist": None},
+        )
+        self.assertEqual(primary_title, "Butta Bomma")
+        self.assertIn(("Butta Bomma", "Ala Vaikunthapurramuloo"), pairs)
+        self.assertIn(("Butta Bomma", None), pairs)
+
+        song_only_pairs, song_title, song_artist = main.music_query_combinations(
+            Path("Samajavaragamana (320 kbps).mp3"),
+            {"title": None, "artist": None},
+        )
+        self.assertEqual(song_title, "Samajavaragamana")
+        self.assertIsNone(song_artist)
+        self.assertIn(("Samajavaragamana", None), song_only_pairs)
+
+        # Cascade automatically falls through iTunes -> Deezer when iTunes misses
+        with (
+            mock.patch.object(main, "acoustid_recording_id", return_value=None),
+            mock.patch.object(main, "itunes_music_metadata_lookup", return_value={}),
+            mock.patch.object(
+                main,
+                "deezer_music_metadata_lookup",
+                return_value={
+                    "title": "Butta Bomma",
+                    "artist": "Armaan Malik",
+                    "album": "Ala Vaikunthapurramuloo",
+                    "genre": "Soundtrack",
+                    "external_id": "deezer:track:999",
+                    "metadata_provider": "deezer",
+                    "_artwork_url": "https://e-cdns-images.dzcdn.net/images/cover/abc/500x500.jpg",
+                },
+            ),
+            mock.patch.object(main, "musicbrainz_json", return_value=None),
+            mock.patch.object(main, "lrclib_lyrics_lookup", return_value="[00:10.00]Butta Bomma"),
+        ):
+            result = main.music_metadata_lookup(
+                Path("Butta Bomma.mp3"),
+                {"title": "Butta Bomma", "artist": None},
+                force_match=True,
+            )
+        self.assertEqual(result["metadata_provider"], "deezer")
+        self.assertEqual(result["artist"], "Armaan Malik")
+        self.assertEqual(result["lyrics"], "[00:10.00]Butta Bomma")
+
 
 if __name__ == "__main__":
     unittest.main()
