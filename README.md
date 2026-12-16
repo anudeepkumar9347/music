@@ -4,7 +4,7 @@ A self-hosted Drive, music, and movie library for one NAS laptop. FastAPI, SQLit
 
 ## Start the NAS
 
-On Ubuntu with Docker Compose installed:
+On Ubuntu  with Docker Compose installed:
 
 ```sh
 cd nas
