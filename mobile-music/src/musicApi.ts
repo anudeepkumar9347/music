@@ -14,6 +14,9 @@ export type Track = {
   coverArt?: string;
   streamUrl?: string;
   genre?: string;
+  language?: string;
+  lyrics?: string;
+  description?: string;
   track?: number;
   year?: number;
 };
@@ -48,6 +51,8 @@ type NasMedia = {
   artwork_path?: string | null;
   genre?: string | null;
   language?: string | null;
+  lyrics?: string | null;
+  description?: string | null;
   release_date?: string | null;
   created_at?: string | null;
 };
@@ -82,6 +87,16 @@ export class MusicApi {
 
   async ping(): Promise<void> {
     await this.request<{ status: string }>('/health');
+  }
+
+  clearCache(): void {
+    this.libraryCache = null;
+  }
+
+  async allTracks(forceRefresh = false): Promise<Track[]> {
+    if (forceRefresh) this.clearCache();
+    const tracks = await this.loadMusicLibrary();
+    return tracks.map(track => this.toTrack(track));
   }
 
   async albums(size = 40): Promise<Album[]> {
@@ -211,6 +226,9 @@ export class MusicApi {
       coverArt: this.coverPath(item) ? this.protectedUrl(this.coverPath(item)!) : undefined,
       streamUrl: this.protectedUrl(`/api/media/${encodeURIComponent(item.id)}`),
       genre: item.genre || undefined,
+      language: item.language || undefined,
+      lyrics: item.lyrics || undefined,
+      description: item.description || undefined,
       year: item.release_date ? Number(item.release_date.slice(0, 4)) || undefined : undefined,
     };
   }

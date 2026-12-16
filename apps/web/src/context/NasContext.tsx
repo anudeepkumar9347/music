@@ -182,6 +182,8 @@ interface NasContextValue {
         playlistIds?: string[];
         metadataProvider?: string;
         externalId?: string;
+        checksum?: string;
+        allowDuplicate?: boolean;
       }
     >,
     options?: {
@@ -232,6 +234,8 @@ interface NasContextValue {
         file: File;
         metadataProvider?: string;
         externalId?: string;
+        checksum?: string;
+        allowDuplicate?: boolean;
       }
     >,
     options?: {
@@ -1104,6 +1108,8 @@ export function NasProvider({ children }: { children: React.ReactNode }) {
           playlistIds?: string[];
           metadataProvider?: string;
           externalId?: string;
+          checksum?: string;
+          allowDuplicate?: boolean;
         }
       >,
       options: {
@@ -1145,7 +1151,7 @@ export function NasProvider({ children }: { children: React.ReactNode }) {
                 speedBytesPerSec: info?.speedBytesPerSec,
               });
             },
-            { folderId, signal: options.signal }
+            { folderId, signal: options.signal, checksum: item.checksum, force: item.allowDuplicate }
           );
           uploadedCount += 1;
         }
@@ -1628,6 +1634,8 @@ export function NasProvider({ children }: { children: React.ReactNode }) {
           file: File;
           metadataProvider?: string;
           externalId?: string;
+          checksum?: string;
+          allowDuplicate?: boolean;
         }
       >,
       options: {
@@ -1668,7 +1676,7 @@ export function NasProvider({ children }: { children: React.ReactNode }) {
                 speedBytesPerSec: info?.speedBytesPerSec,
               });
             },
-            { folderId, signal: options.signal }
+            { folderId, signal: options.signal, checksum: item.checksum, force: item.allowDuplicate }
           );
           uploadedCount += 1;
         }

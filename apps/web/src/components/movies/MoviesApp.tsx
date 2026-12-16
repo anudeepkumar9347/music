@@ -25,11 +25,11 @@ import {
   X,
 } from 'lucide-react';
 import { useNas } from '../../context/NasContext';
-import { formatNasError, liveNasApi } from '../../services/nasApiClient';
+import { computeFileSha256, DuplicateCheckResult, formatNasError, liveNasApi } from '../../services/nasApiClient';
 import { MediaUploadProgress, MovieItem, MovieMediaType, TvEpisode } from '../../types/nas';
 import { formatBytes, formatDuration } from '../../utils/format';
 import { extractVideoThumbnail } from '../../utils/mediaInspect';
-import { MediaUploadStatus } from '../shell/MediaUploadStatus';
+import { DuplicateWarningBanner, MediaUploadStatus } from '../shell/MediaUploadStatus';
 import { CinemaPlayerModal } from './CinemaPlayerModal';
 
 interface PendingMovieDraft {
@@ -51,6 +51,9 @@ interface PendingMovieDraft {
   seasons?: number;
   metadataProvider?: string;
   externalId?: string;
+  checksum?: string;
+  duplicateMatch?: DuplicateCheckResult | null;
+  allowDuplicate?: boolean;
 }
 
 interface MovieCatalogMatch {
@@ -65,6 +68,7 @@ interface MovieCatalogMatch {
   seasons?: number;
   metadataProvider?: string;
   externalId?: string;
+  duplicateMatch?: DuplicateCheckResult | null;
 }
 
 function PosterArt({
@@ -295,6 +299,64 @@ export function MoviesApp() {
     setCatalogMatches([]);
     setUploadError(null);
     setUploadProgress(null);
+
+    void Promise.all(
+      drafts.map(async (draft) => {
+        const checksum = await computeFileSha256(draft.file);
+        try {
+          const duplicateMatch = await liveNasApi.checkDuplicate(connection, {
+            kind: 'movie',
+            filename: draft.fileName,
+            size: draft.size,
+            checksum,
+            title: draft.title,
+          });
+          setUploadDrafts((prev) =>
+            prev
+              ? prev.map((item) =>
+                  item.id === draft.id
+                    ? { ...item, checksum, duplicateMatch: duplicateMatch.duplicate ? duplicateMatch : null }
+                    : item
+                )
+              : null
+          );
+        } catch {
+          if (checksum) {
+            setUploadDrafts((prev) =>
+              prev ? prev.map((item) => (item.id === draft.id ? { ...item, checksum } : item)) : null
+            );
+          }
+        }
+      })
+    );
+  };
+
+  const verifyDraftDuplicate = async (draftId: string, patch: Partial<PendingMovieDraft>) => {
+    const target = uploadDrafts?.find((d) => d.id === draftId);
+    if (!target) return;
+    const merged = { ...target, ...patch };
+    try {
+      const duplicateMatch = await liveNasApi.checkDuplicate(connection, {
+        kind: 'movie',
+        filename: merged.fileName,
+        size: merged.size,
+        checksum: merged.checksum,
+        title: merged.title,
+        release_date: merged.releaseDate,
+        external_id: merged.externalId,
+      });
+      setUploadDrafts((prev) =>
+        prev
+          ? prev.map((item) =>
+              item.id === draftId
+                ? { ...item, duplicateMatch: duplicateMatch.duplicate ? duplicateMatch : null }
+                : item
+            )
+          : null
+      );
+    } catch {
+      // Server enforces duplicate detection during upload.
+    }
   };
 
   const closeUploadModal = (draftsToRevoke: PendingMovieDraft[] | null = uploadDrafts) => {
@@ -342,7 +404,18 @@ export function MoviesApp() {
         editedTitle && editedTitle !== initialTitle
           ? `${editedTitle}${fileYear && !/\b(19\d{2}|20\d{2})\b/.test(editedTitle) ? ` (${fileYear})` : ''}${ext}`
           : draft.fileName;
-      const metadata = await liveNasApi.lookupMetadata(connection, queryName, 'movie');
+      const metadata = await liveNasApi.lookupMetadata(connection, queryName, 'movie', {
+        title: editedTitle || undefined,
+        size: draft.size,
+        checksum: draft.checksum,
+      });
+      const dupMatch =
+        metadata.duplicate === true && metadata.duplicate_match && typeof metadata.duplicate_match === 'object'
+          ? ({ duplicate: true, ...(metadata.duplicate_match as Record<string, unknown>) } as DuplicateCheckResult)
+          : null;
+      if (dupMatch) {
+        updateActiveDraft({ duplicateMatch: dupMatch });
+      }
       if (metadata.matched !== true) {
         setCatalogMatches([]);
         pushToast({ tone: 'info', title: 'No metadata match found' });
@@ -358,6 +431,7 @@ export function MoviesApp() {
         posterUrl: typeof metadata.artwork_url === 'string' ? metadata.artwork_url : undefined,
         metadataProvider: typeof metadata.metadata_provider === 'string' ? metadata.metadata_provider : undefined,
         externalId: typeof metadata.external_id === 'string' ? metadata.external_id : undefined,
+        duplicateMatch: dupMatch,
       }]);
     } catch (error) {
       const formatted = formatNasError(error);
@@ -373,6 +447,14 @@ export function MoviesApp() {
 
   const handleSubmitUploads = async () => {
     if (!uploadDrafts || isUploading) return;
+    const blocked = uploadDrafts.find((d) => d.duplicateMatch?.duplicate && !d.allowDuplicate);
+    if (blocked) {
+      setUploadError({
+        code: 'ERR_DUPLICATE',
+        message: blocked.duplicateMatch?.reason || `"${blocked.title}" already exists in the NAS library. Remove it or check "Upload anyway".`,
+      });
+      return;
+    }
     const controller = new AbortController();
     uploadAbortRef.current = controller;
     setIsUploading(true);
@@ -1428,13 +1510,18 @@ export function MoviesApp() {
                         key={d.id}
                         type="button"
                         onClick={() => setActiveDraftIdx(idx)}
-                        className={`block w-full truncate rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
                           idx === activeDraftIdx
                             ? 'bg-[#18181B] font-medium text-white dark:bg-[#F4F4F5] dark:text-black'
                             : 'bg-[#FAFAFA] text-[#18181B] dark:bg-[#000000] dark:text-[#F4F4F5]'
                         }`}
                       >
-                        {d.title}
+                        <span className="truncate">{d.title}</span>
+                        {d.duplicateMatch?.duplicate && !d.allowDuplicate && (
+                          <span className="shrink-0 rounded bg-[#F59E0B]/25 px-1.5 py-0.5 text-[10px] font-semibold text-[#FBBF24]">
+                            Dup
+                          </span>
+                        )}
                       </button>
                     ))}
                   </div>
@@ -1466,8 +1553,8 @@ export function MoviesApp() {
                         key={`${sug.externalId || sug.title}-${idx}`}
                         type="button"
                         disabled={isUploading}
-                        onClick={() =>
-                          updateActiveDraft({
+                        onClick={() => {
+                          const patch: Partial<PendingMovieDraft> = {
                             title: sug.title,
                             mediaType: sug.mediaType,
                             language: sug.language,
@@ -1479,8 +1566,11 @@ export function MoviesApp() {
                             seasons: sug.seasons,
                             metadataProvider: sug.metadataProvider,
                             externalId: sug.externalId,
-                          })
-                        }
+                            duplicateMatch: sug.duplicateMatch ?? activeDraft.duplicateMatch,
+                          };
+                          updateActiveDraft(patch);
+                          void verifyDraftDuplicate(activeDraft.id, patch);
+                        }}
                         className="block w-full rounded-lg border border-[#E4E4E7] bg-white p-2 text-left hover:border-[#18181B] disabled:opacity-50 dark:border-[#202026] dark:bg-[#0D0D10] dark:hover:border-[#F4F4F5]"
                       >
                         <p className="truncate text-xs font-semibold text-[#18181B] dark:text-[#F4F4F5]">{sug.title}</p>
@@ -1494,6 +1584,24 @@ export function MoviesApp() {
               </div>
 
               <div className="flex-1 space-y-3 text-xs">
+                <DuplicateWarningBanner
+                  match={activeDraft.duplicateMatch}
+                  allowDuplicate={Boolean(activeDraft.allowDuplicate)}
+                  disabled={isUploading}
+                  onToggleAllow={(allow) => updateActiveDraft({ allowDuplicate: allow })}
+                  onRemoveDraft={() => {
+                    if (activeDraft.videoUrl?.startsWith('blob:')) URL.revokeObjectURL(activeDraft.videoUrl);
+                    const remaining = uploadDrafts.filter((d) => d.id !== activeDraft.id);
+                    if (remaining.length === 0) {
+                      setUploadDrafts(null);
+                      setCatalogMatches([]);
+                      setUploadError(null);
+                    } else {
+                      setUploadDrafts(remaining);
+                      setActiveDraftIdx((idx) => Math.min(idx, remaining.length - 1));
+                    }
+                  }}
+                />
                 <div className="flex items-start gap-4">
                   <PosterArt item={activeDraft} className="h-24 w-16 shrink-0 rounded-lg" />
                   <div className="min-w-0 flex-1 space-y-2">

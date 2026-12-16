@@ -239,6 +239,70 @@ class DriveFeatureTests(unittest.TestCase):
         self.assertEqual(movies[0]["external_id"], "omdb:tt5323662")
         self.assertEqual(movies[0]["metadata_provider"], "omdb")
 
+    def test_duplicate_detection_checks_checksum_file_and_metadata(self):
+        payload = b"identical-song-audio-bytes"
+        session = main.create_upload("track-one.mp3", len(payload), None, False, None)
+        main.append_upload(
+            session["id"],
+            offset=0,
+            chunk=UploadFile(filename="chunk.bin", file=io.BytesIO(payload)),
+            _=None,
+        )
+        main.complete_upload(
+            session["id"],
+            drive_upload=False,
+            metadata_confirmed=True,
+            title="Keshava Madhava",
+            artist="Sid Sriram",
+            album="Singles",
+            external_id="musicbrainz:abc-123",
+            metadata_provider="musicbrainz",
+            edited_fields='["title","artist","album"]',
+            _=None,
+        )
+
+        # 1. Renamed file with identical SHA-256 checksum is detected
+        checksum = main._file_sha256(main.MEDIA_ROOT / "track-one.mp3")
+        by_checksum = main.check_upload_duplicate(
+            main.DuplicateCheckInput(kind="music", filename="renamed.mp3", size=999, checksum=checksum),
+            _=None,
+        )
+        self.assertTrue(by_checksum["duplicate"])
+        self.assertEqual(by_checksum["match_type"], "checksum")
+
+        # 2. Different file bytes but matching metadata (title + artist) is detected
+        by_meta = main.check_upload_duplicate(
+            main.DuplicateCheckInput(
+                kind="music",
+                filename="different-rip.flac",
+                size=12345,
+                title="keshava madhava",
+                artist="Sid Sriram",
+            ),
+            _=None,
+        )
+        self.assertTrue(by_meta["duplicate"])
+        self.assertEqual(by_meta["match_type"], "metadata")
+
+        # 3. Server rejects duplicate resumable completion unless force=True
+        dup_session = main.create_upload("different-rip.mp3", len(payload), None, False, None)
+        main.append_upload(
+            dup_session["id"],
+            offset=0,
+            chunk=UploadFile(filename="chunk.bin", file=io.BytesIO(payload)),
+            _=None,
+        )
+        with self.assertRaises(HTTPException) as conflict:
+            main.complete_upload(
+                dup_session["id"],
+                drive_upload=False,
+                metadata_confirmed=True,
+                title="Keshava Madhava",
+                artist="Sid Sriram",
+                _=None,
+            )
+        self.assertEqual(conflict.exception.status_code, 409)
+
     def test_image_thumbnail_is_resized_and_cached(self):
         if main.Image is None:
             self.skipTest("Pillow is not installed")

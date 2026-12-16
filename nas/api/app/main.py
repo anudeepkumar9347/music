@@ -219,6 +219,125 @@ class UserInput(BaseModel):
     password: str
 
 
+class DuplicateCheckInput(BaseModel):
+    kind: str = "music"
+    filename: str | None = None
+    size: int | None = None
+    checksum: str | None = None
+    title: str | None = None
+    artist: str | None = None
+    album: str | None = None
+    external_id: str | None = None
+    release_date: str | None = None
+    media_type: str | None = None
+
+
+def _file_sha256(path: Path) -> str:
+    digest_builder = hashlib.sha256()
+    with path.open("rb") as media_file:
+        for chunk in iter(lambda: media_file.read(1024 * 1024), b""):
+            digest_builder.update(chunk)
+    return digest_builder.hexdigest()
+
+
+def _find_duplicate_media(
+    db: sqlite3.Connection,
+    *,
+    kind: str,
+    filename: str | None = None,
+    size: int | None = None,
+    checksum: str | None = None,
+    title: str | None = None,
+    artist: str | None = None,
+    album: str | None = None,
+    external_id: str | None = None,
+    release_date: str | None = None,
+) -> dict[str, Any] | None:
+    """Detect an existing non-trashed library item by file checksum, name/size, external ID, or metadata."""
+    columns = "id, name, path, kind, size, title, artist, album, release_date, external_id, checksum"
+    clean_checksum = (checksum or "").strip().lower()
+    if clean_checksum:
+        row = db.execute(
+            f"SELECT {columns} FROM media WHERE deleted_at IS NULL AND LOWER(checksum) = ? LIMIT 1",
+            (clean_checksum,),
+        ).fetchone()
+        if row:
+            existing = dict(row)
+            return {
+                "match_type": "checksum",
+                "reason": f"Exact file duplicate of \"{existing.get('title') or existing['name']}\" ({existing['name']}).",
+                "existing": existing,
+            }
+
+    safe_name = Path((filename or "").replace("\\", "/")).name.strip()
+    if safe_name and size is not None and size > 0:
+        row = db.execute(
+            f"SELECT {columns} FROM media WHERE deleted_at IS NULL AND LOWER(name) = LOWER(?) AND size = ? LIMIT 1",
+            (safe_name, int(size)),
+        ).fetchone()
+        if row:
+            existing = dict(row)
+            return {
+                "match_type": "file",
+                "reason": f"A file with the same name and size already exists ({existing['name']}).",
+                "existing": existing,
+            }
+
+    clean_external_id = (external_id or "").strip()
+    if clean_external_id:
+        row = db.execute(
+            f"SELECT {columns} FROM media WHERE deleted_at IS NULL AND external_id = ? LIMIT 1",
+            (clean_external_id,),
+        ).fetchone()
+        if row:
+            existing = dict(row)
+            return {
+                "match_type": "external_id",
+                "reason": f"This catalog entry already exists in the NAS library as \"{existing.get('title') or existing['name']}\".",
+                "existing": existing,
+            }
+
+    wanted_title = normalized_text(title)
+    wanted_artist = normalized_text(artist)
+    wanted_album = normalized_text(album)
+    wanted_year = (release_date or "").strip()[:4]
+    if wanted_title and kind in {"music", "movie"}:
+        candidates = db.execute(
+            f"SELECT {columns} FROM media WHERE deleted_at IS NULL AND kind = ?",
+            (kind,),
+        ).fetchall()
+        for row in candidates:
+            existing = dict(row)
+            if normalized_text(existing.get("title")) != wanted_title:
+                continue
+            if kind == "music":
+                row_artist = normalized_text(existing.get("artist"))
+                row_album = normalized_text(existing.get("album"))
+                if wanted_artist:
+                    matched = row_artist == wanted_artist
+                elif wanted_album:
+                    matched = row_album == wanted_album
+                else:
+                    matched = not row_artist
+                if matched:
+                    label = f"{existing.get('title') or existing['name']}" + (f" by {existing['artist']}" if existing.get("artist") else "")
+                    return {
+                        "match_type": "metadata",
+                        "reason": f"Duplicate song metadata: \"{label}\" already exists ({existing['name']}).",
+                        "existing": existing,
+                    }
+            else:
+                row_year = str(existing.get("release_date") or "").strip()[:4]
+                if not wanted_year or not row_year or row_year == wanted_year:
+                    return {
+                        "match_type": "metadata",
+                        "reason": f"Duplicate title metadata: \"{existing.get('title') or existing['name']}\" already exists ({existing['name']}).",
+                        "existing": existing,
+                    }
+
+    return None
+
+
 def media_kind(path: Path) -> str:
     if path.suffix.lower() in {".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wav"}:
         return "music"
@@ -243,11 +362,7 @@ def media_metadata(path: Path) -> dict[str, str | None]:
                     seen_tags.add(key)
         except (OSError, subprocess.SubprocessError):
             pass
-    digest_builder = hashlib.sha256()
-    with path.open("rb") as media_file:
-        for chunk in iter(lambda: media_file.read(1024 * 1024), b""):
-            digest_builder.update(chunk)
-    digest = digest_builder.hexdigest()
+    digest = _file_sha256(path)
     metadata["checksum"] = digest
     metadata["dominant_color"] = f"#{digest[:6]}"
     if media_kind(path) in {"music", "movie"} and shutil.which("ffmpeg"):
@@ -796,7 +911,15 @@ def search(q: str, _: None = Depends(require_token)) -> list[dict[str, Any]]:
 
 
 @app.get("/api/metadata/lookup")
-def lookup_upload_metadata(filename: str, kind: str, _: None = Depends(require_token)) -> dict[str, Any]:
+def lookup_upload_metadata(
+    filename: str,
+    kind: str,
+    title: str | None = Query(default=None),
+    artist: str | None = Query(default=None),
+    size: int | None = Query(default=None),
+    checksum: str | None = Query(default=None),
+    _: None = Depends(require_token),
+) -> dict[str, Any]:
     if kind not in {"music", "movie"}:
         raise HTTPException(status_code=400, detail="Metadata lookup supports music or movie files")
     safe_name = Path(filename.replace("\\", "/")).name
@@ -807,8 +930,8 @@ def lookup_upload_metadata(filename: str, kind: str, _: None = Depends(require_t
         stem = source.stem.replace(".", " ").replace("_", " ").strip()
         guessed_artist, separator, guessed_title = stem.partition(" - ")
         metadata: dict[str, str | None] = {
-            "title": guessed_title.strip() if separator else stem,
-            "artist": guessed_artist.strip() if separator else None,
+            "title": title.strip() if title and title.strip() else (guessed_title.strip() if separator else stem),
+            "artist": artist.strip() if artist and artist.strip() else (guessed_artist.strip() if separator else None),
             "album": None, "language": None, "genre": None, "description": None,
             "release_date": None, "external_id": None, "metadata_provider": None,
             "artwork_path": None, "dominant_color": None, "checksum": None, "duration": None,
@@ -817,9 +940,10 @@ def lookup_upload_metadata(filename: str, kind: str, _: None = Depends(require_t
         if not remote:
             remote = itunes_music_metadata_lookup(source, metadata)
     else:
-        title, _, detected_type = clean_media_title(source)
+        parsed_title, _, detected_type = clean_media_title(source)
         metadata = {
-            "title": title, "artist": None, "album": None, "language": None,
+            "title": title.strip() if title and title.strip() else parsed_title,
+            "artist": None, "album": None, "language": None,
             "genre": None, "description": None, "release_date": None,
             "external_id": None, "metadata_provider": None, "artwork_path": None,
             "dominant_color": None, "checksum": None, "duration": None,
@@ -834,7 +958,42 @@ def lookup_upload_metadata(filename: str, kind: str, _: None = Depends(require_t
     metadata.update({key: value for key, value in remote.items() if value is not None})
     metadata["artwork_url"] = artwork_url
     metadata["matched"] = bool(metadata.get("metadata_provider"))
+    with connection() as db:
+        dup = _find_duplicate_media(
+            db,
+            kind=kind,
+            filename=safe_name,
+            size=size,
+            checksum=checksum,
+            title=metadata.get("title"),
+            artist=metadata.get("artist"),
+            album=metadata.get("album"),
+            external_id=metadata.get("external_id"),
+            release_date=metadata.get("release_date"),
+        )
+    metadata["duplicate"] = bool(dup)
+    metadata["duplicate_match"] = dup
     return metadata
+
+
+@app.post("/api/uploads/check-duplicate")
+def check_upload_duplicate(payload: DuplicateCheckInput, _: None = Depends(require_token)) -> dict[str, Any]:
+    with connection() as db:
+        match = _find_duplicate_media(
+            db,
+            kind=payload.kind,
+            filename=payload.filename,
+            size=payload.size,
+            checksum=payload.checksum,
+            title=payload.title,
+            artist=payload.artist,
+            album=payload.album,
+            external_id=payload.external_id,
+            release_date=payload.release_date,
+        )
+    if not match:
+        return {"duplicate": False, "match_type": None, "reason": None, "existing": None}
+    return {"duplicate": True, **match}
 
 
 @app.get("/api/artwork/{media_id}")
@@ -1378,6 +1537,7 @@ def upload(
     edited_fields: str = Form(default="[]"),
     artwork_url: str | None = Form(default=None),
     drive_upload: bool = Form(default=False),
+    force: bool = Form(default=False),
     _: None = Depends(require_token),
 ) -> dict[str, str]:
     safe_name = Path((file.filename or "upload.bin").replace("\\", "/")).name
@@ -1400,6 +1560,26 @@ def upload(
                 destination.unlink(missing_ok=True)
                 raise HTTPException(status_code=413, detail="Upload exceeds storage limit")
             output.write(chunk)
+    is_drive = drive_upload is True
+    allow_duplicate = force is True
+    if not is_drive and not allow_duplicate:
+        file_checksum = _file_sha256(destination)
+        with connection() as db:
+            dup = _find_duplicate_media(
+                db,
+                kind=media_kind(Path(safe_name)),
+                filename=safe_name,
+                size=destination.stat().st_size,
+                checksum=file_checksum,
+                title=title if isinstance(title, str) else None,
+                artist=artist if isinstance(artist, str) else None,
+                album=album if isinstance(album, str) else None,
+                external_id=external_id if isinstance(external_id, str) else None,
+                release_date=release_date if isinstance(release_date, str) else None,
+            )
+        if dup:
+            destination.unlink(missing_ok=True)
+            raise HTTPException(status_code=409, detail=dup["reason"])
     scan_library(enrich_external=not metadata_confirmed and not drive_upload)
     if metadata_confirmed and not drive_upload:
         _apply_confirmed_metadata(
@@ -1434,6 +1614,8 @@ def create_upload(
     folder_id: int | None = Query(default=None),
     drive_upload: bool = Query(default=False),
     _: None = Depends(require_token),
+    checksum: str | None = Query(default=None),
+    force: bool = Query(default=False),
 ) -> dict[str, Any]:
     safe_name = Path(name.replace("\\", "/")).name
     if not safe_name or safe_name in {".", ".."}:
@@ -1449,6 +1631,16 @@ def create_upload(
         relative = folder_path(db, folder_id) / safe_name
         if (IMPORT_ROOT / relative).exists() or (MEDIA_ROOT / relative).exists() or db.execute("SELECT 1 FROM media WHERE path = ?", (relative.as_posix(),)).fetchone():
             raise HTTPException(status_code=409, detail="A file with that name already exists in the destination")
+        if not (drive_upload is True) and not (force is True):
+            dup = _find_duplicate_media(
+                db,
+                kind=media_kind(Path(safe_name)),
+                filename=safe_name,
+                size=total,
+                checksum=checksum if isinstance(checksum, str) else None,
+            )
+            if dup:
+                raise HTTPException(status_code=409, detail=dup["reason"])
         db.execute("INSERT INTO upload_sessions(id, name, total, path, created_at, folder_id, drive_upload) VALUES(?, ?, ?, ?, ?, ?, ?)", (upload_id, safe_name, total, str(path), datetime.now(timezone.utc).isoformat(), folder_id, int(bool(drive_upload))))
         db.commit()
     path.touch()
@@ -1543,6 +1735,7 @@ def complete_upload(
     metadata_provider: str | None = Form(default=None),
     edited_fields: str = Form(default="[]"),
     artwork_url: str | None = Form(default=None),
+    force: bool = Form(default=False),
     _: None = Depends(require_token),
 ) -> dict[str, str]:
     with UPLOAD_SESSION_LOCK:
@@ -1563,11 +1756,31 @@ def complete_upload(
             indexed_destination = MEDIA_ROOT / relative
             if destination.exists() or indexed_destination.exists() or db.execute("SELECT 1 FROM media WHERE path = ?", (relative.as_posix(),)).fetchone():
                 raise HTTPException(status_code=409, detail="A file with that name already exists in the destination")
+            is_drive = bool(session["drive_upload"] or (drive_upload is True))
+            allow_duplicate = force is True
+            if not is_drive and not allow_duplicate:
+                file_checksum = _file_sha256(source)
+                dup = _find_duplicate_media(
+                    db,
+                    kind=media_kind(Path(name)),
+                    filename=name,
+                    size=source.stat().st_size,
+                    checksum=file_checksum,
+                    title=title if isinstance(title, str) else None,
+                    artist=artist if isinstance(artist, str) else None,
+                    album=album if isinstance(album, str) else None,
+                    external_id=external_id if isinstance(external_id, str) else None,
+                    release_date=release_date if isinstance(release_date, str) else None,
+                )
+                if dup:
+                    source.unlink(missing_ok=True)
+                    db.execute("DELETE FROM upload_sessions WHERE id = ?", (upload_id,))
+                    db.commit()
+                    raise HTTPException(status_code=409, detail=dup["reason"])
             destination.parent.mkdir(parents=True, exist_ok=True)
             _move_upload_file(source, destination)
             db.execute("DELETE FROM upload_sessions WHERE id = ?", (upload_id,))
             db.commit()
-    is_drive = bool(session["drive_upload"] or (drive_upload is True))
     confirmed = metadata_confirmed is True
     scan_library(enrich_external=not is_drive and not confirmed)
     if confirmed and not is_drive:

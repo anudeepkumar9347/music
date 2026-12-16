@@ -124,6 +124,32 @@ export interface ChunkedUploadProgress {
   speedBytesPerSec: number;
 }
 
+export interface DuplicateCheckResult {
+  duplicate: boolean;
+  match_type: 'checksum' | 'file' | 'external_id' | 'metadata' | null;
+  reason: string | null;
+  existing?: {
+    id: number;
+    name: string;
+    path?: string;
+    title?: string | null;
+    artist?: string | null;
+    album?: string | null;
+    size?: number;
+  } | null;
+}
+
+export async function computeFileSha256(file: File, maxBytes = 256 * 1024 * 1024): Promise<string | undefined> {
+  if (file.size > maxBytes || !window.crypto?.subtle) return undefined;
+  try {
+    const buffer = await file.arrayBuffer();
+    const digest = await window.crypto.subtle.digest('SHA-256', buffer);
+    return Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  } catch {
+    return undefined;
+  }
+}
+
 function errorCodeForStatus(status: number): string {
   switch (status) {
     case 400:
@@ -482,6 +508,8 @@ async function uploadChunked(
     signal?: AbortSignal;
     onUploadId?: (uploadId: string) => void;
     metadata?: UploadMetadata;
+    checksum?: string;
+    force?: boolean;
   }
 ): Promise<{ status: string; name: string; uploadId: string }> {
   const totalChunks = Math.max(1, Math.ceil(file.size / UPLOAD_CHUNK_SIZE));
@@ -509,6 +537,8 @@ async function uploadChunked(
     const query = new URLSearchParams({ name: file.name, total: String(file.size) });
     if (folderId) query.set('folder_id', String(numericId(folderId, 'folder')));
     query.set('drive_upload', options.driveUpload ? 'true' : 'false');
+    if (options.checksum) query.set('checksum', options.checksum);
+    if (options.force) query.set('force', 'true');
     const session = await nasFetch<{ id: string; received: number }>(
       config,
       `/api/uploads?${query.toString()}`,
@@ -619,6 +649,11 @@ async function uploadChunked(
         }
       }
       await appendArtwork(form, metadata.artwork_url);
+      if (options.force) form.append('force', 'true');
+      completeBody = form;
+    } else if (options.force) {
+      const form = new FormData();
+      form.append('force', 'true');
       completeBody = form;
     }
 
@@ -952,10 +987,41 @@ export const liveNasApi = {
   getMovieProgress: (config: ConnectionConfig, id: string) =>
     nasFetch<{ position: number }>(config, `/api/progress/${numericId(id)}`),
 
-  lookupMetadata: (config: ConnectionConfig, fileName: string, kind: 'music' | 'movie') => {
+  lookupMetadata: (
+    config: ConnectionConfig,
+    fileName: string,
+    kind: 'music' | 'movie',
+    extra?: { title?: string; artist?: string; size?: number; checksum?: string }
+  ) => {
     const query = new URLSearchParams({ filename: fileName, kind });
-    return nasFetch<Record<string, unknown>>(config, `/api/metadata/lookup?${query.toString()}`);
+    if (extra?.title) query.set('title', extra.title);
+    if (extra?.artist) query.set('artist', extra.artist);
+    if (extra?.size !== undefined) query.set('size', String(extra.size));
+    if (extra?.checksum) query.set('checksum', extra.checksum);
+    return nasFetch<Record<string, unknown>>(config, `/api/metadata/lookup?${query.toString()}`, {
+      timeoutMs: 12000,
+    });
   },
+
+  checkDuplicate: (
+    config: ConnectionConfig,
+    payload: {
+      kind: 'music' | 'movie' | 'file';
+      filename?: string;
+      size?: number;
+      checksum?: string;
+      title?: string;
+      artist?: string;
+      album?: string;
+      external_id?: string;
+      release_date?: string;
+    }
+  ) =>
+    nasFetch<DuplicateCheckResult>(config, '/api/uploads/check-duplicate', {
+      method: 'POST',
+      body: payload,
+      timeoutMs: 8000,
+    }),
 
   uploadFile: (
     config: ConnectionConfig,
@@ -983,12 +1049,16 @@ export const liveNasApi = {
     options: {
       folderId?: string | null;
       signal?: AbortSignal;
+      checksum?: string;
+      force?: boolean;
     } = {}
   ): Promise<{ status: string; name: string; uploadId: string }> =>
     uploadChunked(config, file, options.folderId ?? null, onProgress, {
       driveUpload: false,
       metadata,
       signal: options.signal,
+      checksum: options.checksum,
+      force: options.force,
     }),
 
   cancelUpload: (config: ConnectionConfig, uploadId: string) =>

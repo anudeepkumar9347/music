@@ -35,11 +35,11 @@ import {
   X,
 } from 'lucide-react';
 import { useNas } from '../../context/NasContext';
-import { formatNasError, liveNasApi } from '../../services/nasApiClient';
+import { computeFileSha256, DuplicateCheckResult, formatNasError, liveNasApi } from '../../services/nasApiClient';
 import { MediaUploadProgress, MusicPlaylist, MusicTrack } from '../../types/nas';
 import { formatBytes, formatDuration } from '../../utils/format';
 import { inspectAudioFile } from '../../utils/mediaInspect';
-import { MediaUploadStatus } from '../shell/MediaUploadStatus';
+import { DuplicateWarningBanner, MediaUploadStatus } from '../shell/MediaUploadStatus';
 
 type SmartPlaylistKey = 'lossless' | 'most_played' | 'this_month';
 type MusicNavView = 'tracks' | 'liked' | 'recent' | 'albums' | 'artists' | 'smart' | 'playlist';
@@ -64,6 +64,9 @@ interface PendingTrackDraft {
   extractedFromId3?: boolean;
   metadataProvider?: string;
   externalId?: string;
+  checksum?: string;
+  duplicateMatch?: DuplicateCheckResult | null;
+  allowDuplicate?: boolean;
 }
 
 interface MusicCatalogMatch {
@@ -77,6 +80,7 @@ interface MusicCatalogMatch {
   artworkUrl?: string;
   metadataProvider?: string;
   externalId?: string;
+  duplicateMatch?: DuplicateCheckResult | null;
 }
 
 function AlbumArt({
@@ -435,6 +439,67 @@ export function MusicApp() {
     setCatalogMatches([]);
     setUploadError(null);
     setUploadProgress(null);
+
+    void Promise.all(
+      drafts.map(async (draft) => {
+        const checksum = await computeFileSha256(draft.file);
+        try {
+          const duplicateMatch = await liveNasApi.checkDuplicate(connection, {
+            kind: 'music',
+            filename: draft.fileName,
+            size: draft.size,
+            checksum,
+            title: draft.title,
+            artist: draft.artist,
+            album: draft.album,
+          });
+          setUploadDrafts((prev) =>
+            prev
+              ? prev.map((item) =>
+                  item.id === draft.id
+                    ? { ...item, checksum, duplicateMatch: duplicateMatch.duplicate ? duplicateMatch : null }
+                    : item
+                )
+              : null
+          );
+        } catch {
+          if (checksum) {
+            setUploadDrafts((prev) =>
+              prev ? prev.map((item) => (item.id === draft.id ? { ...item, checksum } : item)) : null
+            );
+          }
+        }
+      })
+    );
+  };
+
+  const verifyDraftDuplicate = async (draftId: string, patch: Partial<PendingTrackDraft>) => {
+    const target = uploadDrafts?.find((d) => d.id === draftId);
+    if (!target) return;
+    const merged = { ...target, ...patch };
+    try {
+      const duplicateMatch = await liveNasApi.checkDuplicate(connection, {
+        kind: 'music',
+        filename: merged.fileName,
+        size: merged.size,
+        checksum: merged.checksum,
+        title: merged.title,
+        artist: merged.artist,
+        album: merged.album,
+        external_id: merged.externalId,
+      });
+      setUploadDrafts((prev) =>
+        prev
+          ? prev.map((item) =>
+              item.id === draftId
+                ? { ...item, duplicateMatch: duplicateMatch.duplicate ? duplicateMatch : null }
+                : item
+            )
+          : null
+      );
+    } catch {
+      // Keep server-side enforcement on upload if pre-check fails.
+    }
   };
 
   const closeUploadModal = (draftsToRevoke: PendingTrackDraft[] | null = uploadDrafts) => {
@@ -451,7 +516,19 @@ export function MusicApp() {
   const handleLookupCatalog = async (draft: PendingTrackDraft) => {
     setIsLookingUp(true);
     try {
-      const metadata = await liveNasApi.lookupMetadata(connection, draft.fileName, 'music');
+      const metadata = await liveNasApi.lookupMetadata(connection, draft.fileName, 'music', {
+        title: draft.title,
+        artist: draft.artist,
+        size: draft.size,
+        checksum: draft.checksum,
+      });
+      const dupMatch =
+        metadata.duplicate === true && metadata.duplicate_match && typeof metadata.duplicate_match === 'object'
+          ? ({ duplicate: true, ...(metadata.duplicate_match as Record<string, unknown>) } as DuplicateCheckResult)
+          : null;
+      if (dupMatch) {
+        updateActiveDraft({ duplicateMatch: dupMatch });
+      }
       if (metadata.matched !== true) {
         setCatalogMatches([]);
         pushToast({ tone: 'info', title: 'No metadata match found' });
@@ -468,6 +545,7 @@ export function MusicApp() {
         artworkUrl: typeof metadata.artwork_url === 'string' ? metadata.artwork_url : undefined,
         metadataProvider: typeof metadata.metadata_provider === 'string' ? metadata.metadata_provider : undefined,
         externalId: typeof metadata.external_id === 'string' ? metadata.external_id : undefined,
+        duplicateMatch: dupMatch,
       }]);
     } catch (error) {
       const formatted = formatNasError(error);
@@ -483,6 +561,14 @@ export function MusicApp() {
 
   const handleSubmitUploads = async () => {
     if (!uploadDrafts || isUploading) return;
+    const blocked = uploadDrafts.find((d) => d.duplicateMatch?.duplicate && !d.allowDuplicate);
+    if (blocked) {
+      setUploadError({
+        code: 'ERR_DUPLICATE',
+        message: blocked.duplicateMatch?.reason || `"${blocked.title}" already exists in the NAS library. Remove it or check "Upload anyway".`,
+      });
+      return;
+    }
     const controller = new AbortController();
     uploadAbortRef.current = controller;
     setIsUploading(true);
@@ -1863,13 +1949,18 @@ export function MusicApp() {
                           key={d.id}
                           type="button"
                           onClick={() => setActiveDraftIdx(idx)}
-                          className={`block w-full truncate rounded-lg px-2.5 py-1.5 text-left text-xs ${
+                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs ${
                             idx === activeDraftIdx
                               ? 'bg-[#E11D48] font-medium text-white'
                               : 'bg-[#FAFAFA] text-[#18181B] hover:bg-[#F4F4F5] dark:bg-[#000000] dark:text-[#F4F4F5]'
                           }`}
                         >
-                          {d.title}
+                          <span className="truncate">{d.title}</span>
+                          {d.duplicateMatch?.duplicate && !d.allowDuplicate && (
+                            <span className="shrink-0 rounded bg-[#F59E0B]/25 px-1.5 py-0.5 text-[10px] font-semibold text-[#FBBF24]">
+                              Dup
+                            </span>
+                          )}
                         </button>
                       ))}
                     </div>
@@ -1902,8 +1993,8 @@ export function MusicApp() {
                         key={`${sug.externalId || sug.title}-${idx}`}
                         type="button"
                         disabled={isUploading}
-                        onClick={() =>
-                          updateActiveDraft({
+                        onClick={() => {
+                          const patch: Partial<PendingTrackDraft> = {
                             title: sug.title,
                             artist: sug.artist,
                             album: sug.album,
@@ -1914,8 +2005,11 @@ export function MusicApp() {
                             artworkUrl: sug.artworkUrl,
                             metadataProvider: sug.metadataProvider,
                             externalId: sug.externalId,
-                          })
-                        }
+                            duplicateMatch: sug.duplicateMatch ?? activeDraft.duplicateMatch,
+                          };
+                          updateActiveDraft(patch);
+                          void verifyDraftDuplicate(activeDraft.id, patch);
+                        }}
                         className="block w-full rounded-lg border border-[#E4E4E7] bg-white p-2 text-left transition-colors hover:border-[#E11D48] disabled:opacity-50 dark:border-[#202026] dark:bg-[#0D0D10]"
                       >
                         <p className="truncate text-xs font-semibold text-[#18181B] dark:text-[#F4F4F5]">{sug.title}</p>
@@ -1929,6 +2023,25 @@ export function MusicApp() {
               </div>
 
               <div className="flex-1 space-y-3 text-xs">
+                <DuplicateWarningBanner
+                  match={activeDraft.duplicateMatch}
+                  allowDuplicate={Boolean(activeDraft.allowDuplicate)}
+                  disabled={isUploading}
+                  onToggleAllow={(allow) => updateActiveDraft({ allowDuplicate: allow })}
+                  onRemoveDraft={() => {
+                    if (activeDraft.audioUrl?.startsWith('blob:')) URL.revokeObjectURL(activeDraft.audioUrl);
+                    if (activeDraft.artworkUrl?.startsWith('blob:')) URL.revokeObjectURL(activeDraft.artworkUrl);
+                    const remaining = uploadDrafts.filter((d) => d.id !== activeDraft.id);
+                    if (remaining.length === 0) {
+                      setUploadDrafts(null);
+                      setCatalogMatches([]);
+                      setUploadError(null);
+                    } else {
+                      setUploadDrafts(remaining);
+                      setActiveDraftIdx((idx) => Math.min(idx, remaining.length - 1));
+                    }
+                  }}
+                />
                 <div className="flex items-center gap-4">
                   <AlbumArt
                     track={{ title: activeDraft.title, artist: activeDraft.artist, artworkUrl: activeDraft.artworkUrl, accentSeed: '#18181B' }}
